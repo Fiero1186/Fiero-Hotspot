@@ -1,6 +1,6 @@
 # Fiero-Hotspot
 
-![Version](https://img.shields.io/badge/version-v2.3.0-blue)
+![Version](https://img.shields.io/badge/version-v2.4.1-blue)
 ![License](https://img.shields.io/badge/license-GPL--3.0-green)
 [![CI](https://github.com/Fiero1186/Fiero-Hotspot/actions/workflows/ci.yml/badge.svg)](https://github.com/Fiero1186/Fiero-Hotspot/actions/workflows/ci.yml)
 
@@ -170,7 +170,7 @@ The installer:
 6. Installs shared helpers to `/usr/local/lib/fiero-hotspot/common.sh` and binaries to `/usr/local/bin/fiero-hotspot` and `/usr/local/bin/fiero-prompt`
 7. Installs the systemd unit to `/etc/systemd/system/fiero-hotspot.service`
 8. Installs the udev rule to `/etc/udev/rules.d/99-fiero-hotspot.rules`
-9. Creates a sudoers drop-in at `/etc/sudoers.d/fiero-hotspot` granting the target user passwordless `systemctl start|stop` for `fiero-hotspot.service`. The rule is validated with `visudo -c` *before* it is put in place (with automatic rollback of modified install targets on failure), so a bad rule can never break `sudo`.
+9. Creates a sudoers drop-in at `/etc/sudoers.d/fiero-hotspot` granting the target user passwordless `systemctl start|stop` for `fiero-hotspot.service` (used by `fiero-prompt`) and passwordless CLI control for `/usr/local/bin/fiero-hotspot {start|stop|restart|status}`. The rule is validated with `visudo -c` *before* it is put in place (with automatic rollback of modified install targets on failure), so a bad rule can never break `sudo`.
 10. Reloads udev rules and systemd daemon
 
 ### Configuration
@@ -205,16 +205,16 @@ sudo systemctl stop fiero-hotspot.service
 
 ### CLI Commands
 
-`fiero-hotspot` doubles as a user-facing CLI tool. Commands that query hardware or system state (`start`, `stop`, `restart`, `status`, `clients`, `mode`, `doctor`) require root.
+`fiero-hotspot` doubles as a user-facing CLI tool. Operational commands (`start`, `stop`, `restart`, `status`) are granted passwordless `sudo` access for `TARGET_USER` via `/etc/sudoers.d/fiero-hotspot` and auto-elevate when invoked bare from `/usr/local/bin/fiero-hotspot`. Commands that inspect sensitive runtime namespaces, audit system configuration, or modify `/etc/fiero-hotspot.conf` (`clients`, `doctor`, `mode`) still require explicit `sudo` authentication.
 
 ```bash
-sudo fiero-hotspot start          # Start the hotspot daemon
-sudo fiero-hotspot stop           # Stop the hotspot daemon
-sudo fiero-hotspot restart        # Restart the hotspot daemon
-sudo fiero-hotspot status         # Show daemon state, AP interface, SSID, channel, AC power, client count
-sudo fiero-hotspot clients        # List connected devices (MAC, signal dBm, DHCP IP, hostname)
-sudo fiero-hotspot mode           # Toggle or set trigger mode (auto|manual|on|off|enable|disable)
-sudo fiero-hotspot doctor         # Audit hardware concurrency, permissions, and system integration
+fiero-hotspot start               # Start the hotspot daemon (passwordless for TARGET_USER)
+fiero-hotspot stop                # Stop the hotspot daemon (passwordless for TARGET_USER)
+fiero-hotspot restart             # Restart the hotspot daemon (passwordless for TARGET_USER)
+fiero-hotspot status              # Show daemon state, AP interface, SSID, channel, AC power, client count (passwordless for TARGET_USER)
+sudo fiero-hotspot clients        # List connected devices (requires sudo password)
+sudo fiero-hotspot mode           # Toggle or set trigger mode (auto|manual|on|off|enable|disable; requires sudo password)
+sudo fiero-hotspot doctor         # Audit hardware concurrency, permissions, and system integration (requires sudo password)
 fiero-hotspot version             # Show version (also: -v, --version) — no root required
 fiero-hotspot help                # Print usage menu (also: -h, --help, or no arguments)
 ```

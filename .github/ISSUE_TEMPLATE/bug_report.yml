@@ -19,7 +19,7 @@ body:
     attributes:
       label: Fiero-Hotspot version
       description: Output of `fiero-hotspot version`
-      placeholder: fiero-hotspot v2.3.0
+      placeholder: fiero-hotspot v2.4.1
     validations:
       required: true
   - type: input
