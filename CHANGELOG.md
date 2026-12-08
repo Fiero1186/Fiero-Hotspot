@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.4.0] - 2026-12-08
+
+### Added
+- **Bare passwordless CLI control**: `fiero-hotspot start`, `stop`, `restart`, and `status` now auto-elevate via `/usr/bin/sudo -n` when invoked bare from `/usr/local/bin/fiero-hotspot` by a user permitted in `/etc/sudoers.d/fiero-hotspot`.
+- **Outdated sudoers check in `doctor`**: warns when `/etc/sudoers.d/fiero-hotspot` passes `visudo -cf` but is missing the CLI rules (`sudo ./install.sh --update`).
+- **Sudoers policy tests**: added `tests/docker/install.bats` coverage using real `/usr/bin/sudo -l` and bare `status`/`clients`/`doctor`/`mode` checks, and updated `tests/live/test_harness.sh` Phase 9a.
+
+### Changed
+- **Expanded `/etc/sudoers.d/fiero-hotspot` allowlist**: `install.sh` now grants `$TARGET_USER` exact-match `NOPASSWD` access for `/usr/local/bin/fiero-hotspot {start,stop,restart,status}` alongside the existing `/usr/bin/systemctl {start,stop} fiero-hotspot.service` rules used by `fiero-prompt`. `clients`, `doctor`, `mode`, `systemctl restart|enable|disable`, `install.sh`, and `uninstall.sh` continue to require a `sudo` password.
+
 ## [2.3.0] - 2026-12-08
 
 ### Added
