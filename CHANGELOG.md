@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.4.1] - 2026-12-08
+
+### Fixed
+- **Live test harness `nobody` privilege drop**: `tests/live/test_harness.sh` Phase 9a now uses `setpriv` (falling back to `su` if unavailable) to test unprivileged `start`/`stop`/`status` rejection as `nobody`, avoiding PAM account-expiration failures (`su: User account has expired`).
+
 ## [2.4.0] - 2026-12-08
 
 ### Added

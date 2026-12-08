@@ -777,11 +777,20 @@ fi
 
 if [[ "${PHASE9_BLOCKED:-0}" -eq 0 ]]; then
 
+	run_as_nobody() {
+		if command -v setpriv >/dev/null 2>&1; then
+			setpriv --reuid="$(id -u nobody)" --regid="$(id -g nobody)" --clear-groups "$@"
+		else
+			# shellcheck disable=SC2016 # positional args expand inside inner bash -c
+			su -s /bin/bash nobody -c '"$1" "$2"' _ "$@"
+		fi
+	}
+
 	# 9a. Unprivileged execution, bare auto-elevation & error routing
 	set +e
-	SU_START_OUT=$(su -s /bin/bash nobody -c "$SCRIPT_UNDER_TEST start" 2>&1)
+	SU_START_OUT=$(run_as_nobody "$SCRIPT_UNDER_TEST" start 2>&1)
 	SU_START_RC=$?
-	SU_STOP_OUT=$(su -s /bin/bash nobody -c "$SCRIPT_UNDER_TEST stop" 2>&1)
+	SU_STOP_OUT=$(run_as_nobody "$SCRIPT_UNDER_TEST" stop 2>&1)
 	SU_STOP_RC=$?
 	SU_STATUS_OUT=$(su - "$TARGET_USER" -c "$SCRIPT_UNDER_TEST status" 2>&1)
 	SU_STATUS_RC=$?
@@ -820,8 +829,10 @@ if [[ "${PHASE9_BLOCKED:-0}" -eq 0 ]]; then
 	else
 		edge_result "Phase 9a.5: bare status as target user -> exit 0 via auto-sudo" FAIL
 	fi
-	SU_STATUS_DENIED_OUT=$(su -s /bin/bash nobody -c "$SCRIPT_UNDER_TEST status" 2>&1) || SU_STATUS_DENIED_RC=$?
-	SU_STATUS_DENIED_RC=${SU_STATUS_DENIED_RC:-0}
+	set +e
+	SU_STATUS_DENIED_OUT=$(run_as_nobody "$SCRIPT_UNDER_TEST" status 2>&1)
+	SU_STATUS_DENIED_RC=$?
+	set -e
 	if [[ "$SU_STATUS_DENIED_RC" -eq 1 ]] && [[ "$SU_STATUS_DENIED_OUT" == *"Status requires root"* ]]; then
 		edge_result "Phase 9a.6: unprivileged status (nobody) -> exit 1 + error" PASS
 	else
