@@ -24,6 +24,6 @@ jobs:
         with:
           persist-credentials: false
 
-      # Same container and entry point as `tests/run.sh` on a laptop.
+      # Same container and entry point as `tests/docker/run.sh` on a laptop.
       - name: Run test suite
-        run: tests/run.sh
+        run: tests/docker/run.sh

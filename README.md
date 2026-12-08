@@ -1,6 +1,6 @@
 # Fiero-Hotspot
 
-![Version](https://img.shields.io/badge/version-v2.2.0-blue)
+![Version](https://img.shields.io/badge/version-v2.3.0-blue)
 ![License](https://img.shields.io/badge/license-GPL--3.0-green)
 [![CI](https://github.com/Fiero1186/Fiero-Hotspot/actions/workflows/ci.yml/badge.svg)](https://github.com/Fiero1186/Fiero-Hotspot/actions/workflows/ci.yml)
 
@@ -117,15 +117,22 @@ Hotspots started by other tools (for example the linux-wifi-hotspot GUI) are lef
 ### Upstream Loss & Backoff
 
 When upstream Wi-Fi drops, the daemon does not tear down immediately — a brief
-roam is common and killing the AP for it would be worse than the outage. It
-holds a **15 second grace window** first, then retries with **exponential
-backoff: 10s, 20s, 40s** across 3 retry windows. Worst case, the AP survives a
-disconnect of roughly **85 seconds** (15 + 10 + 20 + 40) before giving up, at
-which point it writes `DISCONNECTED`, exits `75`, and does **not** auto-restart
-(`RestartPreventExitStatus=75`). Poll cadence is 1s while healthy, 2s during
-backoff. If the Wi-Fi **device itself** disappears from `nl80211`, that is a
-hardware failure rather than a roam and gets a single 5 second re-confirm
-before the same `DISCONNECTED` / exit `75` verdict — no backoff ladder.
+same-channel roam is common and killing the AP for it would be worse than the
+outage. It holds a **5 second grace window** first, then retries with **exponential
+backoff: 2s, 4s** across 2 retry windows (**11 seconds** total with `ap0` active).
+
+Because single-radio (`#channels <= 1`) cards lock the physical radio to the AP's
+channel while `ap0` is running, the station interface cannot scan off-channel if
+the upstream router switched channels. After the 11 second hold, the daemon
+temporarily stops `ap0` (`stop_create_ap drift`) to unlock the radio and polls
+for up to **6 seconds** (`UPSTREAM_SCAN_WAIT=6`, **~17 seconds** worst-case). If
+NetworkManager re-associates on a supported channel, Fiero automatically
+relaunches `create_ap` on the new channel; otherwise it writes `DISCONNECTED`,
+exits `75`, and does **not** auto-restart (`RestartPreventExitStatus=75`),
+leaving the Wi-Fi card unlocked. Poll cadence is 1s throughout. If the Wi-Fi
+**device itself** disappears from `nl80211`, that is a hardware failure rather
+than a roam and gets a single 5 second re-confirm before the same
+`DISCONNECTED` / exit `75` verdict — no backoff ladder.
 
 A *crash* of `create_ap` is treated differently: it exits `1`, and systemd
 restarts the unit (`Restart=on-failure`, `RestartSec=10`, bounded by
@@ -155,15 +162,15 @@ sudo ./install.sh
 
 The installer:
 
-1. Audits required commands and suggests distro-specific package names (Arch/Debian/Fedora)
+1. Audits required commands (`create_ap`, `hostapd`, `dnsmasq`, `iw`, `ip`, `iptables`, `notify-send`, `pgrep`, `pkill`, `flock`, `visudo`) and suggests distro-specific package names (Arch/Debian/Fedora)
 2. Detects the Wi-Fi interface and AC power supply via `/sys/class/power_supply/`
 3. Parses supported channels from `iw phy <phyN> info`, excluding restricted frequencies
 4. Prompts for SSID and password (min 8 chars, WPA2 requirement)
-5. Writes configuration to `/etc/fiero-hotspot.conf` (on a re-install you can keep the existing one) (mode `640`, owned `root:<user>`; the runtime validators also accept mode `600`)
-6. Installs binaries to `/usr/local/bin/fiero-hotspot` and `/usr/local/bin/fiero-prompt`
+5. Writes configuration to `/etc/fiero-hotspot.conf` (on a re-install you can keep the existing one, or pass `--update` to refresh scripts/unit/rules non-interactively) (mode `640`, owned `root:<user>`; the runtime validators also accept mode `600`)
+6. Installs shared helpers to `/usr/local/lib/fiero-hotspot/common.sh` and binaries to `/usr/local/bin/fiero-hotspot` and `/usr/local/bin/fiero-prompt`
 7. Installs the systemd unit to `/etc/systemd/system/fiero-hotspot.service`
 8. Installs the udev rule to `/etc/udev/rules.d/99-fiero-hotspot.rules`
-9. Creates a sudoers drop-in at `/etc/sudoers.d/fiero-hotspot` granting the target user passwordless `systemctl start|stop` for `fiero-hotspot.service`. The rule is validated with `visudo -c` *before* it is put in place, so a bad rule can never break `sudo`.
+9. Creates a sudoers drop-in at `/etc/sudoers.d/fiero-hotspot` granting the target user passwordless `systemctl start|stop` for `fiero-hotspot.service`. The rule is validated with `visudo -c` *before* it is put in place (with automatic rollback of modified install targets on failure), so a bad rule can never break `sudo`.
 10. Reloads udev rules and systemd daemon
 
 ### Configuration
@@ -198,14 +205,16 @@ sudo systemctl stop fiero-hotspot.service
 
 ### CLI Commands
 
-`fiero-hotspot` doubles as a user-facing CLI tool. Commands that query hardware or system state (`start`, `stop`, `status`, `clients`, `mode`) require root.
+`fiero-hotspot` doubles as a user-facing CLI tool. Commands that query hardware or system state (`start`, `stop`, `restart`, `status`, `clients`, `mode`, `doctor`) require root.
 
 ```bash
 sudo fiero-hotspot start          # Start the hotspot daemon
 sudo fiero-hotspot stop           # Stop the hotspot daemon
+sudo fiero-hotspot restart        # Restart the hotspot daemon
 sudo fiero-hotspot status         # Show daemon state, AP interface, SSID, channel, AC power, client count
 sudo fiero-hotspot clients        # List connected devices (MAC, signal dBm, DHCP IP, hostname)
 sudo fiero-hotspot mode           # Toggle or set trigger mode (auto|manual|on|off|enable|disable)
+sudo fiero-hotspot doctor         # Audit hardware concurrency, permissions, and system integration
 fiero-hotspot version             # Show version (also: -v, --version) — no root required
 fiero-hotspot help                # Print usage menu (also: -h, --help, or no arguments)
 ```
@@ -253,7 +262,7 @@ Removes all installed files, stops/disables the service, and reloads udev/system
 ### Automated Tests (no Wi-Fi hardware needed)
 
 ```bash
-tests/run.sh
+tests/docker/run.sh
 ```
 
 Runs in a throwaway Docker container, exactly like CI does on every pull request: ShellCheck on every script, a `systemd-analyze security` check (exposure must stay at or below 5.0), and bats suites that drive the real `fiero-hotspot.sh`, `fiero-prompt.sh`, `install.sh` and `uninstall.sh` against test doubles of `create_ap`, `iw`, `notify-send` and a fake charger. See [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -261,7 +270,7 @@ Runs in a throwaway Docker container, exactly like CI does on every pull request
 ### Running the On-Hardware Harness
 
 ```bash
-sudo ./test_harness.sh
+sudo ./tests/live/test_harness.sh
 ```
 
 Requires root and a valid `/etc/fiero-hotspot.conf` with `INTERFACE`, `TARGET_USER`, and `TARGET_UID` set.
@@ -327,7 +336,7 @@ Exit code `0` = all tests passed, including a real start/stop of the hotspot. Ex
 When filing a bug report, please include the following diagnostic artifacts:
 
 ```bash
-sudo ./test_harness.sh 2>&1 | tee summary.txt
+sudo ./tests/live/test_harness.sh 2>&1 | tee summary.txt
 lspci | grep -i network > lspci.txt
 iw list > iw_list.txt
 ```
@@ -354,7 +363,7 @@ The AP channel is inherited from the upstream connection's current channel and c
 
 ### Upstream Channel Drift Recovery
 
-When the upstream Wi-Fi connection changes channel (e.g., due to roaming or AP steering), the daemon detects the drift via `iw dev $INTERFACE info` polling - 1 second while the link is healthy, since the 2 second cadence applies only during upstream-loss backoff. Recovery tears the AP down first (up to 15 seconds for a clean `create_ap` exit) and then allows 8 seconds for the relaunch, so a **worst-case switch can take ~23 seconds**. The upstream channel is re-read *after* teardown, because the link may have moved again while the AP was shutting down.
+When the upstream Wi-Fi connection changes channel (e.g., due to roaming or AP steering), the daemon detects the drift via `iw dev $INTERFACE info` polling - 1 second while the link is healthy, since the 2 second cadence applies only during upstream-loss backoff. Recovery tears the AP down first (up to 15 seconds for a clean `create_ap` exit while preserving the pre-daemon baseline snapshot) and then allows 8 seconds for the relaunch, so a **worst-case switch can take ~23 seconds**. The upstream channel is re-read *after* teardown, because the link may have moved again while the AP was shutting down. Drift restarts are rate-limited (`DRIFT_MAX_RETRIES=5` within `DRIFT_WINDOW=120` seconds by default) so an oscillating upstream cannot loop restarts indefinitely.
 
 This recovery is **best-effort and structurally verified**: single-channel-lock hardware (`#channels <= 1`) cannot retune across bands (e.g., 5 GHz → 2.4 GHz). If the new channel falls outside `SUPPORTED_CHANNELS`, the daemon logs the event, notifies the user, and terminates safely rather than attempting an impossible retune.
 
@@ -380,7 +389,7 @@ Requires a physical wireless adapter exposing an `nl80211` interface capable of 
 
 ## Systemd Hardening Rationale
 
-The systemd service achieves a **3.4 OK** exposure rating (`systemd-analyze security fiero-hotspot.service`), down from 4.2 OK in Phase 1, 5.7 MEDIUM in v1.4.1 and 8.2 EXPOSED in v1.2.0. `PrivateTmp=true` is required: with `ProtectSystem=strict` the rest of the filesystem is read-only, and `create_ap` needs a writable `/tmp`. `ReadWritePaths=-/etc/NetworkManager` lets `create_ap` mark its virtual interface as unmanaged. One directive is intentionally omitted because it breaks essential functionality:
+The systemd service achieves a **3.3 OK** exposure rating (`systemd-analyze security fiero-hotspot.service`), down from 3.4 OK in v2.2.0, 4.2 OK in Phase 1, 5.7 MEDIUM in v1.4.1 and 8.2 EXPOSED in v1.2.0. `ProtectHome=true` blocks access to `/home` and `/root`, `KeyringMode=private` isolates the kernel keyring, `PrivateTmp=true` provides a private `/tmp` for `create_ap` under `ProtectSystem=strict`, and `ReadWritePaths=-/etc/NetworkManager` lets `create_ap` mark its virtual interface as unmanaged. One directive is intentionally omitted because it breaks essential functionality:
 
 ### ProtectKernelTunables=true (omitted)
 
@@ -415,10 +424,10 @@ I will do occasional updates to this project whenever I am free to do so, but pl
 
 ### Built with AI, Verified with Ironclad Constraints
 The implementation was vibe-coded using LLMs via OpenCode, under strict systems engineering constraints:
-- **Zero Blind Trust:** Every component—from root-to-user D-Bus session routing down to udev power triggers—was subjected to a strict bash test harness (`test_harness.sh`).
+- **Zero Blind Trust:** Every component—from root-to-user D-Bus session routing down to udev power triggers—was subjected to a strict bash test harness (`tests/live/test_harness.sh`).
 - **Zero Process Leakage:** Background workers, `hostapd`, and `dnsmasq` instances are tracked and reaped on `SIGTERM`/`EXIT` to prevent zombie interfaces and memory leaks.
 - **Race-Condition Safety:** Concurrency is locked down via `flock` file descriptors to guarantee idempotent execution even during erratic AC power plug/unplug events.
-- **Sandboxed Execution:** Hardened systemd unit isolation (`ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp=true`), now with `NoNewPrivileges=true`, `RestrictRealtime=true` and a capability set of `CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SETGID CAP_SETUID` active (the last two exist only so `dnsmasq` can drop to `nobody`) — exposure score 3.4 OK. Desktop notifications flow through `/run/fiero-hotspot/events` instead of a root→user D-Bus hop.
+- **Sandboxed Execution:** Hardened systemd unit isolation (`ProtectSystem=strict`, `ProtectHome=true`, `KeyringMode=private`, `PrivateTmp=true`), `NoNewPrivileges=true`, `RestrictRealtime=true`, and a capability set of `CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SETGID CAP_SETUID` active (the last two exist only so `dnsmasq` can drop to `nobody`) — exposure score 3.3 OK. Desktop notifications flow through `/run/fiero-hotspot/events` instead of a root→user D-Bus hop.
 - **Live USB Boot testing:** Tested in a live boot environment (Arch-Based Garuda Linux iso)
 
 AI handled the rapid boilerplate; strict verification and ShellCheck rules kept the codebase production-grade. But the idea was fully mine.

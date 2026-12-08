@@ -24,15 +24,15 @@ Commit messages follow [Conventional Commits](https://www.conventionalcommits.or
 ### Automated (no Wi-Fi hardware needed)
 
 ```bash
-tests/run.sh             # everything
-tests/run.sh daemon      # one suite: daemon, prompt or install
+tests/docker/run.sh             # everything
+tests/docker/run.sh daemon      # one suite: daemon, prompt or install
 ```
 
 This needs Docker. It builds a small Debian image and runs, inside a throwaway container:
 
 - **ShellCheck** on every script
 - **`systemd-analyze security`**: the service's exposure score must stay at or below 5.0
-- **bats** suites that run the *real* `fiero-hotspot.sh`, `fiero-prompt.sh`, `install.sh` and `uninstall.sh` against test doubles of `create_ap`, `iw`, `notify-send`, `systemctl` and a fake charger (`tests/mocks/`)
+- **bats** suites that run the *real* `fiero-hotspot.sh`, `fiero-prompt.sh`, `install.sh` and `uninstall.sh` against test doubles of `create_ap`, `iw`, `notify-send`, `systemctl` and a fake charger (`tests/docker/mocks/`)
 
 The same command runs in CI on every pull request. The suites replace system commands, so they refuse to run outside the container.
 
@@ -42,13 +42,13 @@ On Windows, run it from Git Bash with Docker Desktop started. Make sure your clo
 
 ```bash
 sudo ./install.sh
-sudo ./test_harness.sh
+sudo ./tests/live/test_harness.sh
 ```
 
 Exit code `0` means everything passed **including a real start/stop of the hotspot**. Exit code `2` means the start/stop was skipped (upstream Wi-Fi on an unsupported channel); connect to a supported channel and run it again before reporting a pass.
 
 ## Style
 
-- Bash, 4-space indentation (tabs in `test_harness.sh`), see [.editorconfig](.editorconfig).
+- Bash, 4-space indentation (tabs in `tests/live/test_harness.sh`), see [.editorconfig](.editorconfig).
 - Root scripts set a fixed `PATH` and must never trust the caller's environment.
 - Only ever touch Fiero-Hotspot's own `create_ap` instance and files; other hotspots on the system must be left alone.

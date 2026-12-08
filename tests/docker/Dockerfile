@@ -1,4 +1,4 @@
-# Throwaway test environment for tests/run.sh and CI. The suites replace
+# Throwaway test environment for tests/docker/run.sh and CI. The suites replace
 # system commands with test doubles, so they only run where
 # FIERO_TEST_CONTAINER=1 is set.
 FROM debian:trixie-slim

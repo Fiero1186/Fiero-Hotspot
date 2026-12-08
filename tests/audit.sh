@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -u
 
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$REPO_ROOT" || exit 1
+
 FAILURES=0
 SKIPPED=()
 
@@ -10,18 +13,18 @@ while IFS= read -r -d '' script; do
         echo "[FAIL] Syntax error in $script"
         FAILURES=$((FAILURES + 1))
     fi
-done < <(find . -type f -name "*.sh" -print0)
+done < <(find . -type f \( -name "*.sh" -o -path "./lib/*" -o -path "./tests/docker/mocks/*" -o -name "*.bash" \) -print0)
 
 echo -e "\n=== 2. Static Analysis (shellcheck) ==="
 if command -v shellcheck >/dev/null 2>&1; then
-    mapfile -d '' SCRIPTS < <(find . -type f -name "*.sh" -print0)
-    # Exclude intentional test idioms:
-    # SC1090/SC1091: Dynamic sourcing of mocked temporary config files
-    # SC2009: Using ps to snapshot CPU/memory columns during lifecycle benchmarks
-    # SC2015: Inline conditionals in test summary output
-    # SC2016: Checking literal expansion strings like '$HOME'
-    # SC2329: Trap-invoked cleanup functions
-    if ! shellcheck -x -e SC1090,SC1091,SC2009,SC2015,SC2016,SC2329 "${SCRIPTS[@]}"; then
+    mapfile -d '' STRICT_SCRIPTS < <(find . -type f \( -name "*.sh" -o -path "./lib/*" -o -path "./tests/docker/mocks/*" \) ! -path "./tests/live/test_harness.sh" -print0)
+    if ! shellcheck -x "${STRICT_SCRIPTS[@]}"; then
+        FAILURES=$((FAILURES + 1))
+    fi
+    if [ -f ./tests/docker/helpers.bash ] && ! shellcheck -s bash -x ./tests/docker/helpers.bash; then
+        FAILURES=$((FAILURES + 1))
+    fi
+    if [ -f ./tests/live/test_harness.sh ] && ! shellcheck -x ./tests/live/test_harness.sh; then
         FAILURES=$((FAILURES + 1))
     fi
 else

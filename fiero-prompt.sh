@@ -43,30 +43,45 @@ watch_events() {
     # ends the reader: tail keeps blocking on the (idle) event file, this
     # shell stays in the pipeline wait holding fd 8, and the flock is never
     # released - so no new watcher can ever start.
-    coproc TAILER { tail -n0 -F "$event_file" 2>/dev/null; }
+    coproc TAILER { exec tail -n0 -F "$event_file" 2>/dev/null; }
     local tail_pid="$TAILER_PID"
+    local poll_s="${FIERO_WATCH_POLL:-30}"
+    local read_rc=0
+    [[ "$poll_s" =~ ^[0-9]+$ ]] && [ "$poll_s" -gt 0 ] || poll_s=30
 
-    while IFS='|' read -r state msg _; do
-        [ -n "$state" ] || continue
-        if [ ! -S "${USER_BUS:-}" ]; then
-            break
+    trap 'kill "$tail_pid" 2>/dev/null || true; wait "$tail_pid" 2>/dev/null || true' EXIT TERM INT
+
+    while true; do
+        if IFS='|' read -t "$poll_s" -r state msg _; then
+            [ -n "$state" ] || continue
+            if [ ! -S "${USER_BUS:-}" ] || [ ! -e "$watch_lock" ]; then
+                break
+            fi
+            urgency="normal"
+            case "$state" in
+            CHANNEL_UNSUPPORTED | DISCONNECTED | ERROR) urgency="critical" ;;
+            STARTING | CHANNEL_DRIFT) urgency="low" ;;
+            esac
+            /usr/bin/notify-send -a "Fiero Hotspot" "Hotspot" "$msg" \
+                --icon=network-wireless \
+                --urgency="$urgency" 2>/dev/null || true
+        else
+            read_rc=$?
+            # read returns >128 on timeout; anything <=128 is EOF/pipe close.
+            [ "$read_rc" -le 128 ] && break
+            if [ ! -S "${USER_BUS:-}" ] || [ ! -e "$watch_lock" ]; then
+                break
+            fi
         fi
-        urgency="normal"
-        case "$state" in
-        CHANNEL_UNSUPPORTED | DISCONNECTED | ERROR) urgency="critical" ;;
-        STARTING | CHANNEL_DRIFT) urgency="low" ;;
-        esac
-        /usr/bin/notify-send -a "Fiero Hotspot" "Hotspot" "$msg" \
-            --icon=network-wireless \
-            --urgency="$urgency" 2>/dev/null || true
     done <&"${TAILER[0]}"
 
-    # Single teardown for both exit paths (EOF, or bus loss via break).
+    # Single teardown for both exit paths (EOF, or bus/lock loss via break).
     # Waiting here rather than inside the loop matters: reaping a coproc
     # unsets $TAILER, and referencing ${TAILER[0]} afterwards is a fatal
     # unbound-variable error under `set -u`.
-    kill "$tail_pid" 2>/dev/null
-    wait "$tail_pid" 2>/dev/null
+    kill "$tail_pid" 2>/dev/null || true
+    wait "$tail_pid" 2>/dev/null || true
+    trap - EXIT TERM INT
 }
 
 if [ "${1:-}" = "watch" ]; then
@@ -80,59 +95,35 @@ if [ "${1:-}" = "watch" ]; then
     exit 0
 fi
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+if [ -f "$SCRIPT_DIR/lib/common.sh" ]; then
+    COMMON_LIB="$SCRIPT_DIR/lib/common.sh"
+elif [ -f "/usr/local/lib/fiero-hotspot/common.sh" ]; then
+    COMMON_LIB="/usr/local/lib/fiero-hotspot/common.sh"
+else
+    echo "[ERR] Shared library lib/common.sh not found." >&2
+    exit 1
+fi
+# shellcheck source=lib/common.sh
+source "$COMMON_LIB"
+
 # Serialises the debounce/supersede step below. Held only for that step, not
 # while the notification is on screen, so a charger flip during an open
 # prompt can still reach the code that cancels the stale prompt.
 USER_LOCK="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/fiero-prompt.lock"
 
 CONFIG_FILE="/etc/fiero-hotspot.conf"
-if [ -f "$CONFIG_FILE" ]; then
-    conf_owner=$(stat -c '%U' "$CONFIG_FILE" 2>/dev/null)
-    conf_perms=$(stat -c '%a' "$CONFIG_FILE" 2>/dev/null)
-    if [ "$conf_owner" = "root" ] && { [ "$conf_perms" = "640" ] || [ "$conf_perms" = "600" ]; }; then
-        # shellcheck disable=SC1090
-        source "$CONFIG_FILE"
-    else
-        echo "[WARN] Config file has unsafe permissions ($conf_perms, owner=$conf_owner). Refusing to source." >&2
-        exit 0
-    fi
+perm_info=$(validate_config_permissions "$CONFIG_FILE") && perm_rc=0 || perm_rc=$?
+if [ "$perm_rc" -eq 0 ]; then
+    # shellcheck disable=SC1090
+    source "$CONFIG_FILE"
+elif [ "$perm_rc" -eq 1 ]; then
+    echo "[WARN] Config file has unsafe permissions (${perm_info%|*}, owner=${perm_info#*|}). Refusing to source." >&2
+    exit 0
 fi
 
-INTERFACE="${INTERFACE:-$(iw dev 2>/dev/null | awk '$1=="Interface" && $2 !~ /^ap[0-9]+/ {print $2; exit}')}"
+INTERFACE="${INTERFACE:-$(detect_wifi_interfaces | head -n1)}"
 SUPPORTED_CHANNELS="${SUPPORTED_CHANNELS:-1,2,3,4,5,6,7,8,9,10,11,36,40,44,48}"
-
-freq_to_channel() {
-    local f="${1%.*}" ch=""
-    if [ "$f" = "2484" ]; then
-        ch=14
-    elif [ "$f" -ge 2407 ] 2>/dev/null && [ "$f" -le 2472 ] 2>/dev/null; then
-        ch=$(((f - 2407) / 5))
-    elif [ "$f" -ge 5000 ] 2>/dev/null; then
-        ch=$(((f - 5000) / 5))
-    fi
-    printf '%s' "$ch"
-}
-
-get_channel() {
-    local line
-    line=$(iw dev "$1" info 2>/dev/null | grep -m1 'channel ')
-    [ -n "$line" ] || return 1
-    FREQ=$(printf '%s\n' "$line" | awk '{for(i=1;i<NF;i++){v=$i; gsub(/[()]/,"",v); if (v ~ /^[0-9][0-9][0-9][0-9](\.[0-9])?$/ &&$(i+1) ~ /MHz/) {print v; exit}}}')
-    [ -n "$FREQ" ] || return 1
-    CH=$(freq_to_channel "$FREQ")
-    [ -n "$CH" ]
-}
-
-refresh_supported_channels() {
-    local phy fresh=""
-    phy=$(iw dev "$INTERFACE" info 2>/dev/null | awk '/wiphy/{print "phy"$2; exit}')
-    if [ -n "$phy" ]; then
-        fresh=$(iw phy "$phy" info 2>/dev/null | grep -E '\* [0-9]+(\.[0-9]+)? MHz \[[0-9]+\]' | grep -viE '(disabled|no IR|radar detection)' | awk -F'[][]' '{print $2}' | paste -sd, -)
-    fi
-    if [ -n "$fresh" ]; then
-        SUPPORTED_CHANNELS="$fresh"
-    fi
-}
 
 USER_BUS="/run/user/$(id -u)/bus"
 if [ ! -S "$USER_BUS" ]; then
@@ -146,7 +137,7 @@ export DBUS_SESSION_BUS_ADDRESS
 # translating daemon state events into desktop notifications (flock-guarded,
 # so only the first spawn wins). Fds 8/9 are closed so it never inherits a
 # held lock.
-command -v setsid >/dev/null 2>&1 && setsid --fork bash "${BASH_SOURCE[0]}" watch >/dev/null 2>&1 <&- 3>&- 8>&- 9>&- &
+command -v setsid >/dev/null 2>&1 && setsid --fork bash "${BASH_SOURCE[0]}" watch >/dev/null 2>&1 <&- 3>&- 8>&- 9>&-
 
 if [ "${AUTO_PROMPT:-true}" != "true" ]; then
     exit 0
@@ -154,27 +145,7 @@ fi
 STATE_FILE="/run/user/$(id -u)/fiero-prompt.state"
 COOLDOWN=11
 
-ac_online() {
-    # Mirror fiero-hotspot.sh: honour the configured supply first, then scan.
-    # Without this the two can disagree on multi-battery / USB-PD hardware and
-    # the prompt fires against a power state the daemon does not believe in.
-    if [ -n "${POWER_SUPPLY:-}" ] &&
-        [ -f "/sys/class/power_supply/$POWER_SUPPLY/online" ] &&
-        [ "$(cat "/sys/class/power_supply/$POWER_SUPPLY/online" 2>/dev/null)" = "1" ]; then
-        return 0
-    fi
-    local supply
-    shopt -s nullglob
-    for supply in /sys/class/power_supply/*; do
-        if [ -f "$supply/type" ] && grep -qE "^(Mains|USB)$" "$supply/type" &&
-            [ "$(cat "$supply/online" 2>/dev/null)" = "1" ]; then
-            return 0
-        fi
-    done
-    return 1
-}
-
-if ac_online; then
+if ac_online /sys/class/power_supply; then
     current_state="online"
 else
     current_state="offline"
@@ -202,7 +173,7 @@ if [ -f "$STATE_FILE" ]; then
             # Duplicate event within the cooldown window -> debounced.
             exit 0
         fi
-        if [ "$old_state" != "$current_state" ]; then
+        if [ "$old_state" != "$current_state" ] && [ "$old_pid" != "$$" ]; then
             # Power state flipped while a prompt was pending -> kill it and its
             # notify-send child so the stale fallback never executes.
             if [ -d "/proc/$old_pid" ]; then
@@ -237,27 +208,28 @@ if [ "$current_state" = "offline" ] && ! systemctl is-active --quiet fiero-hotsp
 fi
 
 if [ "$current_state" = "online" ]; then
-    refresh_supported_channels
+    refresh_supported_channels "$INTERFACE" || true
     CURRENT_CHANNEL=""
-    if iw dev "$INTERFACE" link 2>/dev/null | grep -q "Connected to"; then
+    link_out=$(iw dev "$INTERFACE" link 2>/dev/null || true)
+    if printf '%s' "$link_out" | grep -q "Connected to"; then
         if get_channel "$INTERFACE"; then
             CURRENT_CHANNEL="$CH"
         fi
-    fi
-    if [ -z "$CURRENT_CHANNEL" ]; then
-        CURRENT_FREQ=$(iw dev "$INTERFACE" link 2>/dev/null | grep -oE 'freq: [0-9]+' | awk '{print $2}')
-        [ -n "$CURRENT_FREQ" ] && CURRENT_CHANNEL=$(freq_to_channel "$CURRENT_FREQ")
+        if [ -z "$CURRENT_CHANNEL" ]; then
+            CURRENT_FREQ=$(printf '%s\n' "$link_out" | grep -oE 'freq: [0-9]+(\.[0-9]+)?' | awk '{print $2}')
+            [ -n "$CURRENT_FREQ" ] && CURRENT_CHANNEL=$(freq_to_channel "$CURRENT_FREQ")
+        fi
     fi
 
     if [ -z "$CURRENT_CHANNEL" ]; then
         /usr/bin/notify-send -a "Fiero Hotspot" "Hotspot" "Hotspot not started: not connected to WiFi" \
-            --icon=network-wireless
+            --icon=network-wireless 2>/dev/null || true
         exit 0
     fi
 
     if [[ ",$SUPPORTED_CHANNELS," != *",$CURRENT_CHANNEL,"* ]]; then
         /usr/bin/notify-send -a "Fiero Hotspot" "Hotspot" "Hotspot not started: Channel $CURRENT_CHANNEL is unsupported" \
-            --icon=network-wireless
+            --icon=network-wireless 2>/dev/null || true
         exit 0
     fi
     result=$(/usr/bin/notify-send -a "Fiero Hotspot" "AC connected. Start Fiero Hotspot?" \
@@ -276,20 +248,20 @@ if [ "$current_state" = "online" ]; then
         exit 0
     fi
     if [ -z "$result" ]; then
-        if [ "${AUTO_START_ON_TIMEOUT:-true}" != "true" ] || ! ac_online; then
+        if [ "${AUTO_START_ON_TIMEOUT:-true}" != "true" ] || ! ac_online /sys/class/power_supply; then
             exit 0
         fi
     fi
     # The cable can be pulled while the prompt sits on screen; re-read the
     # power state now so a manual "Start" never brings the AP up on battery.
-    ac_online || exit 0
+    ac_online /sys/class/power_supply || exit 0
     sudo -n /usr/bin/systemctl start fiero-hotspot.service || /usr/bin/notify-send -a "Fiero Hotspot" "Hotspot" "Failed to start service: sudo permission denied" --icon=network-wireless --urgency=critical 2>/dev/null || true
 else
     result=$(/usr/bin/notify-send -a "Fiero Hotspot" "AC disconnected. Stop Fiero Hotspot?" \
         --icon=network-wireless \
         --expire-time=10000 \
         --action="stop=Stop" \
-        --action="keep=Keep Running")
+        --action="keep=Keep Running" 2>/dev/null) || true
     still_current || exit 0
     # Explicit keep -> exit. Timeout -> stop (the safe choice on battery)
     # unless the user opted out (AUTO_STOP_ON_TIMEOUT='false') or the charger
@@ -298,7 +270,7 @@ else
         exit 0
     fi
     if [ -z "$result" ]; then
-        if [ "${AUTO_STOP_ON_TIMEOUT:-true}" != "true" ] || ac_online; then
+        if [ "${AUTO_STOP_ON_TIMEOUT:-true}" != "true" ] || ac_online /sys/class/power_supply; then
             exit 0
         fi
     fi

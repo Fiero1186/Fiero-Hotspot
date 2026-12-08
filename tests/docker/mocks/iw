@@ -36,6 +36,20 @@ case "$*" in
         printf '\t\t\t* %s.0 MHz [%s] (22.0 dBm)\n' $((2407 + 5 * c)) "$c"
     done
     printf '\t\t\t* 5180.0 MHz [36] (22.0 dBm) (no IR)\n'
+    printf '\tvalid interface combinations:\n'
+    if [ -f "$M/no-concur" ]; then
+        printf '\t\t * #{ managed } <= 1, #{ monitor } <= 1,\n\t\t   total <= 2, #channels <= 1\n'
+    else
+        printf '\t\t * #{ managed } <= 1, #{ AP } <= 1,\n\t\t   total <= 2, #channels <= 1\n'
+    fi
+    ;;
+list)
+    printf 'Wiphy phy0\n\tvalid interface combinations:\n'
+    if [ -f "$M/no-concur" ]; then
+        printf '\t\t * #{ managed } <= 1, #{ monitor } <= 1,\n\t\t   total <= 2, #channels <= 1\n'
+    else
+        printf '\t\t * #{ managed } <= 1, #{ AP } <= 1,\n\t\t   total <= 2, #channels <= 1\n'
+    fi
     ;;
 dev)
     echo "phy#0"

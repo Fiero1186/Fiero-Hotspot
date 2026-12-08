@@ -37,6 +37,9 @@ rm -f /usr/local/bin/fiero-prompt
 echo "Removed /usr/local/bin/fiero-prompt"
 pkill -f 'fiero-prompt watch' 2>/dev/null || true
 
+rm -rf /usr/local/lib/fiero-hotspot
+echo "Removed /usr/local/lib/fiero-hotspot"
+
 rm -f /etc/sudoers.d/fiero-hotspot /etc/sudoers.d/.fiero-hotspot.tmp
 echo "Removed /etc/sudoers.d/fiero-hotspot"
 
@@ -54,8 +57,8 @@ rm -f /etc/udev/rules.d/99-fiero-hotspot.rules
 echo "Removed /etc/udev/rules.d/99-fiero-hotspot.rules"
 
 rm -rf /run/fiero-hotspot
-rm -f /run/fiero-hotspot.lock /run/fiero-shutting-down.lock
-rm -f /run/user/*/fiero-prompt.lock /run/user/*/fiero-prompt.state 2>/dev/null || true
+rm -f /run/fiero-hotspot.lock /run/fiero-hotspot.ctrl.lock
+rm -f /run/user/*/fiero-prompt.lock /run/user/*/fiero-prompt.state /run/user/*/fiero-prompt.watch.lock 2>/dev/null || true
 # /tmp/create_ap.* is left alone: create_ap removes its own directories, the
 # service's are in its private /tmp, and others may belong to another tool.
 echo "Cleaned runtime state and lock files"

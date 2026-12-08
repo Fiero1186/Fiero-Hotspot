@@ -172,49 +172,32 @@ edge_assert_equal() {
 	fi
 }
 
-# log() replicated from fiero-hotspot.sh (lines 9-17)
-log() {
-	local level="$1"
-	shift
-	if [ "$level" = "ERR" ]; then
-		echo "[$level] $*" >&2
-	else
-		echo "[$level] $*"
-	fi
-}
+REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+# shellcheck source=lib/common.sh
+source "$REPO_ROOT/lib/common.sh"
 
 # ------------------------------------------------------------------------------
-# 4. shquote() Unit Tests (extracted from install.sh lines 136-139)
+# 4. shquote() Unit Tests (sourced directly from lib/common.sh)
 # ------------------------------------------------------------------------------
-shquote() {
-	local s="$1"
-	s="${s//\'/\'\\\'\'}"
-	printf "'%s'\n" "$s"
-}
-
 edge_assert_equal "Phase 4.1: shquote() simple string" "$(shquote "hello")" "'hello'"
 edge_assert_equal "Phase 4.2: shquote() string with spaces" "$(shquote "hello world")" "'hello world'"
 edge_assert_equal "Phase 4.3: shquote() single quotes" "$(shquote "Bob's")" "'Bob'\\''s'"
+# shellcheck disable=SC2016
 edge_assert_equal "Phase 4.4: shquote() dollar sign (literal)" "$(shquote '$HOME')" "'\$HOME'"
+# shellcheck disable=SC2016
 edge_assert_equal "Phase 4.5: shquote() backticks (literal)" "$(shquote '`whoami`')" "'\`whoami\`'"
 edge_assert_equal "Phase 4.6: shquote() empty string" "$(shquote "")" "''"
 edge_assert_equal "Phase 4.7: shquote() backslash" "$(shquote 'C:\path')" "'C:\\path'"
 edge_assert_equal "Phase 4.8: shquote() double quotes" "$(shquote 'say "hi"')" "'say \"hi\"'"
 
 # ------------------------------------------------------------------------------
-# 5. install.sh Validation Tests (replicated logic, install.sh NOT executed)
+# 5. install.sh Validation Tests (shared lib/common.sh + remaining unit checks)
 # ------------------------------------------------------------------------------
-# Phases 5-7 below run hand-copied replicas of logic from the real scripts, not
-# the real scripts. A replica silently passing is worse than no test: it looks
-# like coverage while the actual code drifts. replica_drift_check makes future
-# drift visible by verifying each copied function still exists and has not
-# moved far from where it stood when this guard was added.
-#
-# NOTE: several of these replicas were already written against much older line
-# numbers (ac_online was cited as 23-32 and now lives at 152). The cited values
-# below are the CURRENT lines, so this measures movement from today onwards,
-# not the historical drift, which is a separate cleanup.
-REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
+# Shared utilities (shquote, ac_online, freq_to_channel, parse_supported_channels,
+# detect_wifi_interfaces, config_safe_value, validate_config_permissions) are
+# sourced directly from lib/common.sh above so zero replica drift is possible.
+# replica_drift_check verifies the remaining inline daemon functions still exist
+# near their expected positions.
 replica_drift_check() {
 	local file="$1" fn="$2" cited="$3" now_line
 	now_line=$(grep -n "^${fn}() {" "$REPO_ROOT/$file" 2>/dev/null | head -1 | cut -d: -f1)
@@ -230,15 +213,11 @@ replica_drift_check() {
 	fi
 }
 
-replica_drift_check "install.sh" "has_non_printable_ascii" 108
-replica_drift_check "fiero-prompt.sh" "ac_online" 152
-replica_drift_check "fiero-prompt.sh" "freq_to_channel" 99
-replica_drift_check "fiero-prompt.sh" "get_channel" 111
-replica_drift_check "fiero-hotspot.sh" "load_config" 142
-replica_drift_check "fiero-hotspot.sh" "start_hotspot" 664
-replica_drift_check "fiero-hotspot.sh" "stop_create_ap" 458
-replica_drift_check "fiero-hotspot.sh" "monitor_hotspot" 536
+replica_drift_check "fiero-hotspot.sh" "load_config" 161
 replica_drift_check "fiero-hotspot.sh" "restore_system_state" 289
+replica_drift_check "fiero-hotspot.sh" "stop_create_ap" 478
+replica_drift_check "fiero-hotspot.sh" "monitor_hotspot" 628
+replica_drift_check "fiero-hotspot.sh" "start_hotspot" 823
 
 # 5a. Dependency detection logic (install.sh lines 14-21)
 cmd_audit() {
@@ -347,21 +326,21 @@ else
 	edge_result "Phase 5c.4: password with special chars accepted" FAIL
 fi
 
-# 5d. Interface detection (install.sh line 61)
-detect_interface() {
-	local output="$1"
-	printf '%s' "$output" | awk '$1=="Interface" && $2 !~ /^ap[0-9]+/ {print $2; exit}'
+# 5d. Interface detection (sourced from lib/common.sh)
+MOCK_IW_DEV_OUT=""
+iw() {
+	if [ "${1:-}" = "dev" ]; then
+		printf '%s\n' "$MOCK_IW_DEV_OUT"
+	fi
 }
+MOCK_IW_DEV_OUT=$'Interface ap0\nInterface wlan0'
+edge_assert_equal "Phase 5d.1: non-ap interface detected" "$(detect_wifi_interfaces | head -n1)" "wlan0"
+MOCK_IW_DEV_OUT=$'Interface ap0\nInterface ap1'
+edge_assert_equal "Phase 5d.2: only ap interfaces -> empty" "$(detect_wifi_interfaces | head -n1)" ""
+unset -f iw
+unset MOCK_IW_DEV_OUT
 
-edge_assert_equal "Phase 5d.1: non-ap interface detected" "$(detect_interface $'Interface ap0\nInterface wlan0')" "wlan0"
-edge_assert_equal "Phase 5d.2: only ap interfaces -> empty" "$(detect_interface $'Interface ap0\nInterface ap1')" ""
-
-# 5e. RF channel parsing (install.sh line 91)
-parse_channels() {
-	local input="$1"
-	printf '%s' "$input" | grep -E '\* [0-9]+(\.[0-9]+)? MHz \[[0-9]+\]' | grep -vE '(disabled|no IR|radar detection)' | awk -F'[][]' '{print $2}' | paste -sd, -
-}
-
+# 5e. RF channel parsing (sourced from lib/common.sh)
 IW_PHY_FULL=$(
 	cat <<'PHYEOF'
 * 2412.000 MHz [1] (30.0 dBm)
@@ -392,50 +371,41 @@ IW_PHY_RESTRICTED=$(
 PHYEOF
 )
 
-edge_assert_equal "Phase 5e.1: parse channels 1-11 and 36-48" "$(parse_channels "$IW_PHY_FULL")" "1,2,3,4,5,6,7,8,9,10,11,36,40,44,48"
-edge_assert_equal "Phase 5e.2: disabled/no IR/radar channels excluded" "$(parse_channels "$IW_PHY_RESTRICTED")" "1,36"
+edge_assert_equal "Phase 5e.1: parse channels 1-11 and 36-48" "$(printf '%s\n' "$IW_PHY_FULL" | parse_supported_channels)" "1,2,3,4,5,6,7,8,9,10,11,36,40,44,48"
+edge_assert_equal "Phase 5e.2: disabled/no IR/radar channels excluded" "$(printf '%s\n' "$IW_PHY_RESTRICTED" | parse_supported_channels)" "1,36"
 
 # ------------------------------------------------------------------------------
-# 6. fiero-prompt.sh Unit Tests (replicated logic, file NOT sourced)
+# 6. fiero-prompt.sh & Shared Helper Unit Tests
 # ------------------------------------------------------------------------------
-# 6a. ac_online() (fiero-prompt.sh lines 23-32) - power supply base override
-ac_online() {
-	local supply
-	local base="${POWER_SUPPLY_BASE:-/sys/class/power_supply}"
-	for supply in "$base"/*; do
-		if [ -f "$supply/type" ] && grep -q "^Mains$" "$supply/type" &&
-			[ "$(cat "$supply/online" 2>/dev/null)" = "1" ]; then
-			return 0
-		fi
-	done
-	return 1
-}
-
+# 6a. ac_online() (sourced from lib/common.sh) - power supply base override
 PSU_MOCK="$EDGE_TMP_DIR/psu"
 mkdir -p "$PSU_MOCK/Mains"
 printf 'Mains\n' >"$PSU_MOCK/Mains/type"
 printf '1\n' >"$PSU_MOCK/Mains/online"
 
-if POWER_SUPPLY_BASE="$PSU_MOCK" ac_online; then
+_SAVE_POWER_SUPPLY="${POWER_SUPPLY:-}"
+POWER_SUPPLY=""
+if ac_online "$PSU_MOCK"; then
 	edge_result "Phase 6a.1: ac_online() - Mains online=1" PASS
 else
 	edge_result "Phase 6a.1: ac_online() - Mains online=1" FAIL
 fi
 
 printf '0\n' >"$PSU_MOCK/Mains/online"
-if POWER_SUPPLY_BASE="$PSU_MOCK" ac_online; then
+if ac_online "$PSU_MOCK"; then
 	edge_result "Phase 6a.2: ac_online() - Mains online=0" FAIL
 else
 	edge_result "Phase 6a.2: ac_online() - Mains online=0" PASS
 fi
 
 rm -rf "$PSU_MOCK/Mains"
-if POWER_SUPPLY_BASE="$PSU_MOCK" ac_online; then
+if ac_online "$PSU_MOCK"; then
 	edge_result "Phase 6a.3: ac_online() - no Mains supply" FAIL
 else
 	edge_result "Phase 6a.3: ac_online() - no Mains supply" PASS
 fi
-unset POWER_SUPPLY_BASE
+POWER_SUPPLY="$_SAVE_POWER_SUPPLY"
+unset _SAVE_POWER_SUPPLY
 
 # 6b. Cooldown debounce logic (fiero-prompt.sh lines 54-69)
 STATE_COOLDOWN=11
@@ -501,20 +471,7 @@ else
 	edge_result "Phase 6b.5: cooldown - malformed state file -> no crash" FAIL
 fi
 
-# 6c. Frequency-to-channel conversion (fiero-prompt.sh lines 77-83)
-freq_to_channel() {
-	local freq="$1"
-	if [ -n "$freq" ]; then
-		if [ "$freq" -ge 2412 ] && [ "$freq" -le 2472 ]; then
-			echo $(((freq - 2407) / 5))
-		elif [ "$freq" -eq 2484 ]; then
-			echo 14
-		elif [ "$freq" -ge 5000 ]; then
-			echo $(((freq - 5000) / 5))
-		fi
-	fi
-}
-
+# 6c. Frequency-to-channel conversion (sourced from lib/common.sh)
 edge_assert_equal "Phase 6c.1: freq 2412 -> channel 1" "$(freq_to_channel 2412)" "1"
 edge_assert_equal "Phase 6c.2: freq 2437 -> channel 6" "$(freq_to_channel 2437)" "6"
 edge_assert_equal "Phase 6c.3: freq 2462 -> channel 11" "$(freq_to_channel 2462)" "11"
@@ -530,13 +487,8 @@ edge_assert_equal "Phase 6c.11: freq 5710 -> channel 142" "$(freq_to_channel 571
 # 6c.12: Dual-layout channel parsing
 CH_LINE_NEW="channel 144 (5720 MHz), width: 20 MHz, center1: 5720 MHz"
 CH_LINE_LEGACY="channel 5720 MHz (144), width: 20 MHz, center1: 5720 MHz"
-parse_ch() {
-	local line="$1" freq
-	freq=$(printf '%s\n' "$line" | awk '{for(i=1;i<NF;i++){v=$i; gsub(/[()]/,"",v); if (v ~ /^[0-9]{4,5}(\.[0-9])?$/ && $(i+1) ~ /MHz/) {print v; exit}}}')
-	freq_to_channel "$freq"
-}
-edge_assert_equal "Phase 6c.12: current iw layout parses 144" "$(parse_ch "$CH_LINE_NEW")" "144"
-edge_assert_equal "Phase 6c.13: legacy iw layout parses 144" "$(parse_ch "$CH_LINE_LEGACY")" "144"
+edge_assert_equal "Phase 6c.12: current iw layout parses 144" "$(freq_to_channel "$(parse_channel_from_info_line "$CH_LINE_NEW")")" "144"
+edge_assert_equal "Phase 6c.13: legacy iw layout parses 144" "$(freq_to_channel "$(parse_channel_from_info_line "$CH_LINE_LEGACY")")" "144"
 
 # 6d. Channel validation against SUPPORTED_CHANNELS (fiero-prompt.sh lines 95-99)
 channel_supported() {
@@ -631,80 +583,35 @@ else
 	edge_result "Phase 7a.2: instance lock - exit 0 with log message" FAIL
 fi
 
-# 7b. Cleanup function (fiero-hotspot.sh lines 52-68) with mocked system commands
-MOCK_CALLS="$EDGE_TMP_DIR/7b-calls.log"
-MOCK_IW_DEV_OUTPUT=""
-
-create_ap() { echo "create_ap:$*" >>"$MOCK_CALLS"; }
-iw() {
-	echo "iw:$*" >>"$MOCK_CALLS"
-	if [[ "$*" == "dev" ]]; then
-		printf '%s\n' "$MOCK_IW_DEV_OUTPUT"
-	fi
-}
-ip() { echo "ip:$*" >>"$MOCK_CALLS"; }
-pkill() { echo "pkill:$*" >>"$MOCK_CALLS"; }
-
-edge_cleanup() {
-	if [ "${SKIP_CLEANUP:-0}" = "1" ]; then
-		return 0
-	fi
-	create_ap --stop "$INTERFACE" 2>/dev/null || true
-	if [ -n "${CREATE_AP_PID:-}" ]; then
-		kill "$CREATE_AP_PID" 2>/dev/null || true
-	fi
-	pkill -f "create_ap.*$INTERFACE" 2>/dev/null || true
-	for dev in $(iw dev 2>/dev/null | awk '$1=="Interface" && $2 ~ /^ap[0-9]+/ {print $2}'); do
-		ip link set dev "$dev" down 2>/dev/null || true
-		iw dev "$dev" del 2>/dev/null || true
-		ip link delete "$dev" 2>/dev/null || true
-	done
-	find /tmp -maxdepth 1 -name "create_ap*" ! -type l -exec rm -rf {} + 2>/dev/null || true
-}
-
-_SAVE_INTERFACE="$INTERFACE"
-INTERFACE=wlan0
-CREATE_AP_PID=""
-
-: >"$MOCK_CALLS"
-SKIP_CLEANUP=1
-edge_cleanup
-SKIP_CLEANUP=0
-if [[ ! -s "$MOCK_CALLS" ]]; then
-	edge_result "Phase 7b.1: SKIP_CLEANUP=1 -> returns immediately" PASS
+# 7b. Credential config safety & permission validation (sourced from lib/common.sh)
+if config_safe_value "ValidPass123" && ! config_safe_value 'bad\pass' && ! config_safe_value " leadspace" && ! config_safe_value "trailspace "; then
+	edge_result "Phase 7b.1: config_safe_value rejects backslashes and edge spaces" PASS
 else
-	edge_result "Phase 7b.1: SKIP_CLEANUP=1 -> returns immediately" FAIL
+	edge_result "Phase 7b.1: config_safe_value rejects backslashes and edge spaces" FAIL
 fi
 
-MOCK_IW_DEV_OUTPUT=$'Interface ap0\nInterface ap1\nInterface p2p-dev-wlan0'
-: >"$MOCK_CALLS"
-edge_cleanup
-if grep -q "iw:dev ap0 del" "$MOCK_CALLS" && grep -q "iw:dev ap1 del" "$MOCK_CALLS"; then
-	edge_result "Phase 7b.2: cleanup removes ap* interfaces" PASS
+PERM_TEST_CFG="$EDGE_TMP_DIR/7b-perm.conf"
+printf "SSID='Test'\n" >"$PERM_TEST_CFG"
+chown root:"$TARGET_USER" "$PERM_TEST_CFG"
+chmod 640 "$PERM_TEST_CFG"
+if validate_config_permissions "$PERM_TEST_CFG" >/dev/null; then
+	edge_result "Phase 7b.2: validate_config_permissions accepts 640 root" PASS
 else
-	edge_result "Phase 7b.2: cleanup removes ap* interfaces" FAIL
-fi
-if ! grep -q "p2p" "$MOCK_CALLS"; then
-	edge_result "Phase 7b.3: cleanup preserves p2p-dev-* interfaces" PASS
-else
-	edge_result "Phase 7b.3: cleanup preserves p2p-dev-* interfaces" FAIL
+	edge_result "Phase 7b.2: validate_config_permissions accepts 640 root" FAIL
 fi
 
-CREATE_AP_TMP="/tmp/create_ap-7b-test-$$"
-touch "$CREATE_AP_TMP"
-: >"$MOCK_CALLS"
-MOCK_IW_DEV_OUTPUT=""
-edge_cleanup
-if [[ ! -e "$CREATE_AP_TMP" ]]; then
-	edge_result "Phase 7b.4: cleanup removes /tmp/create_ap* temp files" PASS
+chmod 644 "$PERM_TEST_CFG"
+if ! validate_config_permissions "$PERM_TEST_CFG" >/dev/null; then
+	edge_result "Phase 7b.3: validate_config_permissions rejects world-readable 644" PASS
 else
-	edge_result "Phase 7b.4: cleanup removes /tmp/create_ap* temp files" FAIL
+	edge_result "Phase 7b.3: validate_config_permissions rejects world-readable 644" FAIL
 fi
 
-unset -f create_ap iw ip pkill
-unset MOCK_CALLS MOCK_IW_DEV_OUTPUT
-INTERFACE="$_SAVE_INTERFACE"
-unset _SAVE_INTERFACE
+if [[ -f /usr/local/lib/fiero-hotspot/common.sh ]] && cmp -s "$REPO_ROOT/lib/common.sh" /usr/local/lib/fiero-hotspot/common.sh; then
+	edge_result "Phase 7b.4: installed common.sh matches repository copy" PASS
+else
+	edge_result "Phase 7b.4: installed common.sh matches repository copy" FAIL
+fi
 
 # 7c. Channel validation (fiero-hotspot.sh lines 96-99)
 validate_hotspot_channel() {
@@ -734,6 +641,7 @@ fi
 
 # 7d. Config file missing required values (fiero-hotspot.sh lines 39-42)
 validate_config_values() {
+	# shellcheck disable=SC1090
 	source "$1"
 	if [ -z "${SSID:-}" ] || [ -z "${PASSWORD:-}" ] || [ -z "${INTERFACE:-}" ]; then
 		log "ERR" "Config file is missing required values (SSID, PASSWORD, INTERFACE)."
@@ -794,15 +702,19 @@ write_config() {
 }
 
 write_config "$EDGE_TMP_DIR/8a-ok" "Fiero Home" "fieropass123" "wlan0"
+# shellcheck disable=SC1091
 OK_OUT=$(source "$EDGE_TMP_DIR/8a-ok" && printf '%s|%s|%s' "${SSID:-}" "${PASSWORD:-}" "${INTERFACE:-}") || true
 edge_assert_equal "Phase 8a.1: valid config sources without error" "$OK_OUT" "Fiero Home|fieropass123|wlan0"
 
 write_config "$EDGE_TMP_DIR/8a-escaped" "Bob's" "p@ssw0rd" "wlan0"
+# shellcheck disable=SC1091
 ESC_OUT=$(source "$EDGE_TMP_DIR/8a-escaped" && printf '%s|%s|%s' "${SSID:-}" "${PASSWORD:-}" "${INTERFACE:-}") || true
 edge_assert_equal "Phase 8a.2: shquoted config values expand correctly" "$ESC_OUT" "Bob's|p@ssw0rd|wlan0"
 
+# shellcheck disable=SC2016
 SSID_SPECIAL='O'"'"'Reilly $HOME `id` hotspot'
 write_config "$EDGE_TMP_DIR/8a-special" "$SSID_SPECIAL" 'p@ss w0rd' 'wlan0'
+# shellcheck disable=SC1091
 SPECIAL_OUT=$(source "$EDGE_TMP_DIR/8a-special" && printf '%s' "${SSID:-}") || true
 edge_assert_equal "Phase 8a.3: special chars in SSID source correctly" "$SPECIAL_OUT" "$SSID_SPECIAL"
 
@@ -826,6 +738,7 @@ fi
 load_config() {
 	local cfg="$1"
 	if [ -f "$cfg" ]; then
+		# shellcheck disable=SC1090
 		source "$cfg"
 	else
 		log "ERR" "Config file not found at $cfg. Run install.sh first."
@@ -850,7 +763,7 @@ SCRIPT_UNDER_TEST="/usr/local/bin/fiero-hotspot"
 
 # Phase 9 exercises the *installed* copy. If it differs from the repository
 # copy, every result below describes old code - say so loudly.
-REPO_SCRIPT="$(cd "$(dirname "$0")" && pwd)/fiero-hotspot.sh"
+REPO_SCRIPT="$REPO_ROOT/fiero-hotspot.sh"
 if [[ -f "$REPO_SCRIPT" ]] && ! cmp -s "$REPO_SCRIPT" "$SCRIPT_UNDER_TEST"; then
 	echo "[HARD FAIL] $SCRIPT_UNDER_TEST differs from $REPO_SCRIPT - re-run install.sh to test your changes."
 	echo "             Skipping Phase 9: every result below would describe stale code."
@@ -1123,7 +1036,7 @@ if [[ "${PHASE9_BLOCKED:-0}" -eq 0 ]]; then
 	}
 
 	FINGERPRINT_BEFORE=$(run_dir_fingerprint)
-	for _sub in help bogus status clients version mode; do
+	for _sub in help bogus status clients version mode doctor; do
 		# </dev/null: bare `mode` prompts interactively (read -rp in
 		# mode_hotspot) and would block forever on the harness's inherited
 		# stdin. EOF makes read fail -> "No change." -> still read-only,
@@ -1239,6 +1152,7 @@ fi
 RESOURCE_SNAPSHOT=""
 if [[ "$STARTUP_SUCCESS" == "true" ]]; then
 	echo "[INFO] Capturing resource footprint..."
+	# shellcheck disable=SC2009
 	RESOURCE_SNAPSHOT=$(ps -eo pid,ppid,cmd,%cpu,rss | grep -E "create_ap|hostapd|dnsmasq" | grep -v grep || true)
 	echo "$RESOURCE_SNAPSHOT"
 	echo "[INFO] Holding active state for 5 seconds..."
@@ -1291,6 +1205,7 @@ dmesg -T --color=never >"$LOG_DIR/05-dmesg-full.log" 2>&1 || true
 
 {
 	echo "=== ACTIVE PROCESS AUDIT ==="
+	# shellcheck disable=SC2009
 	ps aux | grep -E "create_ap|hostapd|dnsmasq" | grep -v grep || true
 	echo -e "\n=== WIRELESS INTERFACES ==="
 	iw dev || true
@@ -1357,6 +1272,21 @@ fi
 # ------------------------------------------------------------------------------
 # 15. Summary Report Generation
 # ------------------------------------------------------------------------------
+if [[ "$STARTUP_SKIPPED" == "true" ]]; then
+	SUMMARY_STARTUP="SKIPPED (Unsupported Channel: ${CURRENT_CHANNEL:-none})"
+	SUMMARY_TEARDOWN="SKIPPED"
+else
+	if [[ "$STARTUP_SUCCESS" == "true" ]]; then
+		SUMMARY_STARTUP="PASS (${STARTUP_TIME_MS} ms)"
+	else
+		SUMMARY_STARTUP="FAIL (Timeout)"
+	fi
+	if [[ "$TEARDOWN_SUCCESS" == "true" ]]; then
+		SUMMARY_TEARDOWN="PASS (${TEARDOWN_TIME_MS} ms)"
+	else
+		SUMMARY_TEARDOWN="FAIL (Timeout)"
+	fi
+fi
 {
 	echo "======================================================================"
 	echo "                     FIERO HOTSPOT TEST SUMMARY                       "
@@ -1366,8 +1296,8 @@ fi
 	echo "Interface           : $INTERFACE"
 	echo "Target User (UID)   : $TARGET_USER ($TARGET_UID)"
 	echo "----------------------------------------------------------------------"
-	echo "Startup Status      : $([[ "$STARTUP_SKIPPED" == "true" ]] && echo "SKIPPED (Unsupported Channel: ${CURRENT_CHANNEL:-none})" || ([[ "$STARTUP_SUCCESS" == "true" ]] && echo "PASS (${STARTUP_TIME_MS} ms)" || echo "FAIL (Timeout)") )"
-	echo "Teardown Status     : $([[ "$STARTUP_SKIPPED" == "true" ]] && echo "SKIPPED" || ([[ "$TEARDOWN_SUCCESS" == "true" ]] && echo "PASS (${TEARDOWN_TIME_MS} ms)" || echo "FAIL (Timeout)") )"
+	echo "Startup Status      : $SUMMARY_STARTUP"
+	echo "Teardown Status     : $SUMMARY_TEARDOWN"
 	echo "Process Leak Audit  : $([[ -z "$LINGERING_PIDS" ]] && echo "PASS (0 orphans)" || echo "FAIL (Lingering PIDs: $LINGERING_PIDS)")"
 	echo "Interface Leak Audit: $([[ -z "$LINGERING_IFACES" ]] && echo "PASS (Clean)" || echo "FAIL (Lingering: $LINGERING_IFACES)")"
 	echo "Kernel/Firmware Dmesg: $([[ -z "$DMESG_FAILS" ]] && echo "PASS (No crashes)" || echo "FAIL (Traces found)")"

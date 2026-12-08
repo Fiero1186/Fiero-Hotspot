@@ -6,12 +6,14 @@ load helpers
 
 PROMPT=/usr/local/bin/fiero-prompt
 # The scripts read /sys/class/power_supply/AC; tests write the same files via
-# /fake-power (see tests/run.sh), because writes under /sys are denied.
+# /fake-power (see tests/docker/run.sh), because writes under /sys are denied.
 AC=/fake-power/AC
 
 setup_file() {
     require_container
     install_mocks
+    install -d -m 755 /usr/local/lib/fiero-hotspot
+    install -m 644 "$REPO/lib/common.sh" /usr/local/lib/fiero-hotspot/common.sh
     # Installed under its real name: the stale-prompt check looks at
     # /proc/<pid>/comm == fiero-prompt.
     install -m 755 "$REPO/fiero-prompt.sh" "$PROMPT"
@@ -201,4 +203,41 @@ emit() { printf '%s|%s|6|1700000000\n' "$1" "$2" >>"$EVENTS"; }
     plug 1
     "$PROMPT"
     [ ! -f "$M/notify" ]
+}
+
+@test "SIGTERM on fiero-prompt watch terminates its tail coprocess cleanly" {
+    start_watcher
+    pid=$(cat "$M/watch.pid")
+    pgrep -P "$pid" -f "tail -n0 -F /run/fiero-hotspot/events" >/dev/null
+    kill -TERM "$pid"
+    for _ in $(seq 1 20); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.2
+    done
+    rm -f "$M/watch.pid"
+    refute pgrep -f "tail -n0 -F /run/fiero-hotspot/events"
+}
+
+@test "watcher exits on idle bus loss without waiting for an event" {
+    FIERO_WATCH_POLL=1 start_watcher
+    pid=$(cat "$M/watch.pid")
+    rm -f /run/user/0/bus
+    for _ in $(seq 1 20); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.25
+    done
+    refute kill -0 "$pid" 2>/dev/null
+    rm -f "$M/watch.pid"
+}
+
+@test "clicking Start after charger is unplugged refuses to start on battery" {
+    plug 1
+    echo 2 >"$M/notify-delay"
+    echo start >"$M/notify-answer"
+    "$PROMPT" 3>&- &
+    pid=$!
+    sleep 0.5
+    plug 0
+    wait "$pid" || true
+    [ ! -f "$M/sudo" ]
 }

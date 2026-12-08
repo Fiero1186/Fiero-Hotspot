@@ -3,12 +3,12 @@
 # Run the whole test suite in a throwaway Debian container - the same way CI
 # does. Needs Docker; works from Linux, macOS and Git Bash on Windows.
 #
-#   tests/run.sh            ShellCheck + systemd-analyze + all bats suites
-#   tests/run.sh daemon     only tests/daemon.bats (also: prompt, install)
+#   tests/docker/run.sh            ShellCheck + systemd-analyze + all bats suites
+#   tests/docker/run.sh daemon     only tests/docker/daemon.bats (also: prompt, install)
 
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 IMAGE="fiero-hotspot-test"
 
 src="$PWD"
@@ -19,7 +19,7 @@ if command -v cygpath >/dev/null 2>&1; then
     export MSYS_NO_PATHCONV=1
 fi
 
-docker build --quiet --tag "$IMAGE" tests >/dev/null
+docker build --quiet --tag "$IMAGE" tests/docker >/dev/null
 
 tty_flag=()
 [ -t 1 ] && tty_flag=(--tty)
@@ -36,4 +36,4 @@ docker run --rm "${tty_flag[@]}" \
     --volume "$POWER_VOLUME:/sys/class/power_supply" \
     --volume "$POWER_VOLUME:/fake-power" \
     --volume "$src:/src:ro" \
-    "$IMAGE" bash /src/tests/in-container.sh "$@"
+    "$IMAGE" bash /src/tests/docker/in-container.sh "$@"

@@ -64,10 +64,14 @@ AUTO_STOP_ON_TIMEOUT='true'
 # the defaults shown. Export them in a systemd drop-in for
 # /etc/systemd/system/fiero-hotspot.service.d/override.conf, not here.
 #
-#   UPSTREAM_GRACE   (15)  seconds to hold the AP up after upstream loss
-#   UPSTREAM_RETRIES (3)   backoff windows before giving up
-#   UPSTREAM_BACKOFF (10)  first backoff window, in seconds (doubles each retry)
+#   UPSTREAM_GRACE     (5)   seconds to hold the AP up after upstream loss
+#   UPSTREAM_RETRIES   (2)   backoff windows before freeing the radio
+#   UPSTREAM_BACKOFF   (2)   first backoff window, in seconds (doubles each retry)
+#   UPSTREAM_SCAN_WAIT (6)   seconds to wait with AP stopped so STA can scan/re-associate (0 = disable)
+#   DRIFT_MAX_RETRIES  (5)   max channel-drift restarts within DRIFT_WINDOW (0 = unlimited)
+#   DRIFT_WINDOW       (120) sliding window in seconds for DRIFT_MAX_RETRIES
 #
-# With the defaults the daemon tolerates roughly 15 + 10 + 20 + 40 = 85 seconds
-# of upstream loss before tearing the hotspot down.
+# With the defaults the daemon holds the AP for ~11s (5 + 2 + 4), then unlocks
+# the radio for up to 6s (~17s total) to recover from off-channel drift before
+# giving up, and stops if the upstream channel flaps more than 5 times in 120s.
 # ---------------------------------------------------------------------------
