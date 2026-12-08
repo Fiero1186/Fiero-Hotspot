@@ -823,11 +823,24 @@ foreign_create_ap_running() {
     return 1
 }
 
-start_hotspot() {
-    if [ "$EUID" -ne 0 ]; then
-        log "ERR" "Starting the hotspot requires root. Run: sudo fiero-hotspot start"
-        exit 1
+# Auto-elevate passwordless CLI subcommands (start/stop/restart/status) when
+# running from the installed binary and permitted by NOPASSWD sudoers.
+require_root_or_auto_sudo() {
+    local action="$1" err_msg="$2"
+    if [ "$EUID" -eq 0 ]; then
+        return 0
     fi
+    if [ "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")" = "/usr/local/bin/fiero-hotspot" ] &&
+        [ -x /usr/bin/sudo ] &&
+        /usr/bin/sudo -n -l /usr/local/bin/fiero-hotspot "$action" >/dev/null 2>&1; then
+        exec /usr/bin/sudo -n /usr/local/bin/fiero-hotspot "$action"
+    fi
+    log "ERR" "$err_msg"
+    exit 1
+}
+
+start_hotspot() {
+    require_root_or_auto_sudo start "Starting the hotspot requires root. Run: sudo fiero-hotspot start"
     load_config
 
     exec 9>"$LOCK_FILE"
@@ -909,10 +922,7 @@ start_hotspot() {
 }
 
 stop_hotspot() {
-    if [ "$EUID" -ne 0 ]; then
-        log "ERR" "Stopping the hotspot requires root. Run: sudo fiero-hotspot stop"
-        exit 1
-    fi
+    require_root_or_auto_sudo stop "Stopping the hotspot requires root. Run: sudo fiero-hotspot stop"
     set_client_traps
     load_config
 
@@ -942,10 +952,7 @@ stop_hotspot() {
 }
 
 restart_hotspot() {
-    if [ "$EUID" -ne 0 ]; then
-        log "ERR" "Restarting the hotspot requires root. Run: sudo fiero-hotspot restart"
-        exit 1
-    fi
+    require_root_or_auto_sudo restart "Restarting the hotspot requires root. Run: sudo fiero-hotspot restart"
     load_config
     if [ -z "${INVOCATION_ID:-}" ] && systemctl is-active --quiet fiero-hotspot.service 2>/dev/null; then
         log "INFO" "Restarting fiero-hotspot.service..."
@@ -965,10 +972,7 @@ restart_hotspot() {
 }
 
 status_hotspot() {
-    if [ "$EUID" -ne 0 ]; then
-        log "ERR" "Status requires root. Run: sudo fiero-hotspot status"
-        exit 1
-    fi
+    require_root_or_auto_sudo status "Status requires root. Run: sudo fiero-hotspot status"
     load_config
 
     local svc_state pid ap_iface ap_channel ap_freq client_count ac_status
@@ -1307,7 +1311,11 @@ doctor_hotspot() {
 
     if [ -f /etc/sudoers.d/fiero-hotspot ]; then
         if command -v visudo >/dev/null 2>&1 && visudo -cf /etc/sudoers.d/fiero-hotspot >/dev/null 2>&1; then
-            doc_pass "sudoers drop-in valid (/etc/sudoers.d/fiero-hotspot)"
+            if grep -q '/usr/local/bin/fiero-hotspot start' /etc/sudoers.d/fiero-hotspot; then
+                doc_pass "sudoers drop-in valid (/etc/sudoers.d/fiero-hotspot)"
+            else
+                doc_warn "sudoers drop-in missing CLI rules (run: sudo ./install.sh --update)"
+            fi
         else
             doc_fail "sudoers drop-in failed visudo validation"
         fi

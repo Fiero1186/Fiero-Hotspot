@@ -136,3 +136,31 @@ install_as_tester() {
     [ "$status" -ne 0 ]
     [[ "$output" == *"unsafe permissions"* ]]
 }
+
+@test "sudoers allows passwordless start/stop/restart/status while keeping clients/doctor/mode/systemctl-restart gated" {
+    run install_as_tester "$ANSWERS"
+    [ "$status" -eq 0 ]
+
+    run /usr/bin/sudo -l -U tester
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"/usr/bin/systemctl start fiero-hotspot.service"* ]]
+    [[ "$output" == *"/usr/bin/systemctl stop fiero-hotspot.service"* ]]
+    [[ "$output" == *"/usr/local/bin/fiero-hotspot start"* ]]
+    [[ "$output" == *"/usr/local/bin/fiero-hotspot stop"* ]]
+    [[ "$output" == *"/usr/local/bin/fiero-hotspot restart"* ]]
+    [[ "$output" == *"/usr/local/bin/fiero-hotspot status"* ]]
+    [[ "$output" != *"/usr/local/bin/fiero-hotspot clients"* ]]
+    [[ "$output" != *"/usr/local/bin/fiero-hotspot doctor"* ]]
+    [[ "$output" != *"/usr/local/bin/fiero-hotspot mode"* ]]
+    [[ "$output" != *"/usr/bin/systemctl restart fiero-hotspot.service"* ]]
+
+    run su -s /bin/bash tester -c '/usr/local/bin/fiero-hotspot status'
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"=== Fiero Hotspot Status ==="* ]]
+
+    for gated in clients doctor mode; do
+        run su -s /bin/bash tester -c "/usr/local/bin/fiero-hotspot $gated"
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"requires root"* ]]
+    done
+}

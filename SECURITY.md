@@ -86,4 +86,9 @@ Shared helpers live in `/usr/local/lib/fiero-hotspot/common.sh` (`0644 root:root
 
 ### sudoers Drop-in
 
-`/etc/sudoers.d/fiero-hotspot` lets the target user run exactly `systemctl start fiero-hotspot.service` and `systemctl stop fiero-hotspot.service` without a password. The installer validates the rule with `visudo -c` before putting it in place.
+`/etc/sudoers.d/fiero-hotspot` grants the target user exact-match `NOPASSWD` access (no wildcards, no `SETENV`) for:
+
+- `/usr/bin/systemctl start fiero-hotspot.service` and `/usr/bin/systemctl stop fiero-hotspot.service` (used by `fiero-prompt` on AC transitions)
+- `/usr/local/bin/fiero-hotspot start`, `stop`, `restart`, and `status` (auto-elevated when invoked bare by `TARGET_USER`)
+
+Commands that inspect root namespaces/system rules (`clients`, `doctor`), modify persistent configuration (`mode`, `install.sh`, `uninstall.sh`), manage unit enablement/restart (`systemctl restart|enable|disable|daemon-reload`), or invoke underlying network tools directly (`create_ap`, `iptables`, `iw`) are intentionally excluded and continue to require a `sudo` password. The installer validates the rule with `visudo -c` before putting it in place.

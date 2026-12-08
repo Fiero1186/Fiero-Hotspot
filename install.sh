@@ -419,7 +419,15 @@ echo "Installed udev rule to /etc/udev/rules.d/99-fiero-hotspot.rules"
 
 # Validate before installing: a broken file in /etc/sudoers.d breaks sudo
 # for the whole system.
-printf '%s ALL=(root) NOPASSWD: /usr/bin/systemctl start fiero-hotspot.service, /usr/bin/systemctl stop fiero-hotspot.service\n' "$TARGET_USER" >"$SUDOERS_TMP"
+cat >"$SUDOERS_TMP" <<EOF
+$TARGET_USER ALL=(root) NOPASSWD: \\
+    /usr/bin/systemctl start fiero-hotspot.service, \\
+    /usr/bin/systemctl stop fiero-hotspot.service, \\
+    /usr/local/bin/fiero-hotspot start, \\
+    /usr/local/bin/fiero-hotspot stop, \\
+    /usr/local/bin/fiero-hotspot restart, \\
+    /usr/local/bin/fiero-hotspot status
+EOF
 chmod 440 "$SUDOERS_TMP"
 chown root:root "$SUDOERS_TMP"
 if ! visudo -cf "$SUDOERS_TMP" >/dev/null; then
@@ -445,8 +453,8 @@ if [ "$AUTO_PROMPT" = "true" ]; then
     echo "(edit both in $CONFIG_PATH)"
     TEST_CMD="sudo systemctl start fiero-hotspot.service"
 else
-    echo "Manual mode: use 'sudo fiero-hotspot start' to start and 'sudo fiero-hotspot stop' to stop."
-    TEST_CMD="sudo fiero-hotspot start"
+    echo "Manual mode: use 'fiero-hotspot start' to start and 'fiero-hotspot stop' to stop."
+    TEST_CMD="fiero-hotspot start"
 fi
 echo "You can manually test it with: $TEST_CMD"
 echo ""

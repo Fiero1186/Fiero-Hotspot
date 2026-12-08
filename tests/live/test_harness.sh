@@ -777,11 +777,11 @@ fi
 
 if [[ "${PHASE9_BLOCKED:-0}" -eq 0 ]]; then
 
-	# 9a. Unprivileged execution & error routing
+	# 9a. Unprivileged execution, bare auto-elevation & error routing
 	set +e
-	SU_START_OUT=$(su - "$TARGET_USER" -c "$SCRIPT_UNDER_TEST start" 2>&1)
+	SU_START_OUT=$(su -s /bin/bash nobody -c "$SCRIPT_UNDER_TEST start" 2>&1)
 	SU_START_RC=$?
-	SU_STOP_OUT=$(su - "$TARGET_USER" -c "$SCRIPT_UNDER_TEST stop" 2>&1)
+	SU_STOP_OUT=$(su -s /bin/bash nobody -c "$SCRIPT_UNDER_TEST stop" 2>&1)
 	SU_STOP_RC=$?
 	SU_STATUS_OUT=$(su - "$TARGET_USER" -c "$SCRIPT_UNDER_TEST status" 2>&1)
 	SU_STATUS_RC=$?
@@ -815,15 +815,17 @@ if [[ "${PHASE9_BLOCKED:-0}" -eq 0 ]]; then
 		edge_result "Phase 9a.4: unprivileged stop -> correct error message" FAIL
 	fi
 
-	if [[ "$SU_STATUS_RC" -eq 1 ]]; then
-		edge_result "Phase 9a.5: unprivileged status -> exit 1" PASS
+	if [[ "$SU_STATUS_RC" -eq 0 ]] && [[ "$SU_STATUS_OUT" == *"=== Fiero Hotspot Status ==="* ]]; then
+		edge_result "Phase 9a.5: bare status as target user -> exit 0 via auto-sudo" PASS
 	else
-		edge_result "Phase 9a.5: unprivileged status -> exit 1" FAIL
+		edge_result "Phase 9a.5: bare status as target user -> exit 0 via auto-sudo" FAIL
 	fi
-	if [[ "$SU_STATUS_OUT" == *"Status requires root"* ]]; then
-		edge_result "Phase 9a.6: unprivileged status -> correct error message" PASS
+	SU_STATUS_DENIED_OUT=$(su -s /bin/bash nobody -c "$SCRIPT_UNDER_TEST status" 2>&1) || SU_STATUS_DENIED_RC=$?
+	SU_STATUS_DENIED_RC=${SU_STATUS_DENIED_RC:-0}
+	if [[ "$SU_STATUS_DENIED_RC" -eq 1 ]] && [[ "$SU_STATUS_DENIED_OUT" == *"Status requires root"* ]]; then
+		edge_result "Phase 9a.6: unprivileged status (nobody) -> exit 1 + error" PASS
 	else
-		edge_result "Phase 9a.6: unprivileged status -> correct error message" FAIL
+		edge_result "Phase 9a.6: unprivileged status (nobody) -> exit 1 + error" FAIL
 	fi
 
 	if [[ "$SU_CLIENTS_RC" -eq 1 ]]; then
