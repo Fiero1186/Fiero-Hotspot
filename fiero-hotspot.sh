@@ -14,15 +14,41 @@
 # GNU General Public License for more details.
 
 set -u
+shopt -s nullglob
 
 # Static PATH: root must never resolve binaries from caller-controlled dirs
 PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export PATH
 
-VERSION="2.2.0"
+VERSION="2.3.0"
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+if [ -f "$SCRIPT_DIR/lib/common.sh" ]; then
+    COMMON_LIB="$SCRIPT_DIR/lib/common.sh"
+elif [ -f "/usr/local/lib/fiero-hotspot/common.sh" ]; then
+    COMMON_LIB="/usr/local/lib/fiero-hotspot/common.sh"
+else
+    echo "[ERR] Shared library lib/common.sh not found." >&2
+    exit 1
+fi
+_common_mode=$(stat -c '%a' "$COMMON_LIB" 2>/dev/null || true)
+if [[ ! "$_common_mode" =~ ^[0-7]*[0145][0145]$ ]]; then
+    echo "[ERR] Shared library $COMMON_LIB has unsafe permissions (${_common_mode:-unknown})." >&2
+    exit 1
+fi
+if [ "$COMMON_LIB" = "/usr/local/lib/fiero-hotspot/common.sh" ] &&
+    [ "$(stat -c '%U' "$COMMON_LIB" 2>/dev/null || true)" != "root" ]; then
+    echo "[ERR] Installed library $COMMON_LIB must be owned by root." >&2
+    exit 1
+fi
+# shellcheck source=lib/common.sh
+source "$COMMON_LIB"
 
 CONFIG_FILE="/etc/fiero-hotspot.conf"
 LOCK_FILE="/run/fiero-hotspot.lock"
+CTRL_LOCK_FILE="/run/fiero-hotspot.ctrl.lock"
+CTRL_LOCK_HELD=0
+STATE_FINALIZED=0
 
 # Per-instance state. Created by systemd (RuntimeDirectory=) or by us when
 # running in the foreground. The directory is world-readable (0755) so the
@@ -43,11 +69,22 @@ SNAP_IPTABLES="$SNAP_DIR/iptables.rules"
 SNAP_NM="$SNAP_DIR/nm.conf"
 SNAP_NM_ABSENT="$SNAP_DIR/nm.absent"
 
-UPSTREAM_GRACE="${UPSTREAM_GRACE:-15}"
-UPSTREAM_RETRIES="${UPSTREAM_RETRIES:-3}"
-UPSTREAM_BACKOFF="${UPSTREAM_BACKOFF:-10}"
+UPSTREAM_GRACE="${UPSTREAM_GRACE:-5}"
+UPSTREAM_RETRIES="${UPSTREAM_RETRIES:-2}"
+UPSTREAM_BACKOFF="${UPSTREAM_BACKOFF:-2}"
+UPSTREAM_SCAN_WAIT="${UPSTREAM_SCAN_WAIT:-6}"
+DRIFT_MAX_RETRIES="${DRIFT_MAX_RETRIES:-5}"
+DRIFT_WINDOW="${DRIFT_WINDOW:-120}"
+EVENTS_MAX_LINES="${EVENTS_MAX_LINES:-500}"
+[[ "$UPSTREAM_GRACE" =~ ^[0-9]+$ ]] || UPSTREAM_GRACE=5
+[[ "$UPSTREAM_RETRIES" =~ ^[0-9]+$ ]] || UPSTREAM_RETRIES=2
+[[ "$UPSTREAM_BACKOFF" =~ ^[0-9]+$ ]] || UPSTREAM_BACKOFF=2
+[[ "$UPSTREAM_SCAN_WAIT" =~ ^[0-9]+$ ]] || UPSTREAM_SCAN_WAIT=6
+[[ "$DRIFT_MAX_RETRIES" =~ ^[0-9]+$ ]] || DRIFT_MAX_RETRIES=5
+[[ "$DRIFT_WINDOW" =~ ^[0-9]+$ ]] || DRIFT_WINDOW=120
+[[ "$EVENTS_MAX_LINES" =~ ^[0-9]+$ ]] || EVENTS_MAX_LINES=500
 UPSTREAM_POLL=1
-UPSTREAM_RECHECK=2
+UPSTREAM_RECHECK=1
 DEVICE_CONFIRM=5
 AP_START_TIMEOUT=8
 AP_STOP_TIMEOUT=15
@@ -55,54 +92,31 @@ CONFDIR_TICKS=30
 EXIT_CRASH=1
 EXIT_UPSTREAM=75
 
-# --- Utility Functions ---
-escape_regex() {
-    # shellcheck disable=SC2016 # the sed expression is meant to be literal
-    printf '%s' "$1" | sed 's/[][\.|$(){}?+*^\\-]/\\&/g'
+acquire_ctrl_lock() {
+    [ "${CTRL_LOCK_HELD:-0}" -eq 1 ] && return 0
+    exec 7>"$CTRL_LOCK_FILE"
+    flock -w 30 7 || log "WARN" "Timed out waiting for control lock; proceeding."
+    CTRL_LOCK_HELD=1
 }
 
-freq_to_channel() {
-    local f="${1%.*}" ch=""
-    if [ "$f" = "2484" ]; then
-        ch=14
-    elif [ "$f" -ge 2407 ] 2>/dev/null && [ "$f" -le 2472 ] 2>/dev/null; then
-        ch=$(((f - 2407) / 5))
-    elif [ "$f" -ge 5000 ] 2>/dev/null; then
-        ch=$(((f - 5000) / 5))
-    fi
-    printf '%s' "$ch"
+release_ctrl_lock() {
+    [ "${CTRL_LOCK_HELD:-0}" -eq 1 ] || return 0
+    flock -u 7 2>/dev/null || true
+    exec 7>&- || true
+    CTRL_LOCK_HELD=0
 }
 
-get_channel() {
-    local line
-    line=$(iw dev "$1" info 2>/dev/null | grep -m1 'channel ')
-    [ -n "$line" ] || return 1
-    FREQ=$(printf '%s\n' "$line" | awk '{for(i=1;i<NF;i++){v=$i; gsub(/[()]/,"",v); if (v ~ /^[0-9][0-9][0-9][0-9](\.[0-9])?$/ &&$(i+1) ~ /MHz/) {print v; exit}}}')
-    [ -n "$FREQ" ] || return 1
-    CH=$(freq_to_channel "$FREQ")
-    [ -n "$CH" ]
-}
-
-refresh_supported_channels() {
-    local phy fresh=""
-    phy=$(iw dev "$INTERFACE" info 2>/dev/null | awk '/wiphy/{print "phy"$2; exit}')
-    if [ -n "$phy" ]; then
-        fresh=$(iw phy "$phy" info 2>/dev/null | grep -E '\* [0-9]+(\.[0-9]+)? MHz \[[0-9]+\]' | grep -viE '(disabled|no IR|radar detection)' | awk -F'[][]' '{print $2}' | paste -sd, -)
-    fi
-    if [ -n "$fresh" ]; then
-        SUPPORTED_CHANNELS="$fresh"
-        log "INFO" "Using live channel list: $SUPPORTED_CHANNELS"
-    fi
-}
-
-# --- Logging Setup ---
-log() {
-    local level="$1"
-    shift
-    if [ "$level" = "ERR" ]; then
-        echo "[$level] $*" >&2
-    else
-        echo "[$level] $*"
+prune_events() {
+    [ -f "$EVENTS_FILE" ] || return 0
+    local line_count tmp
+    line_count=$(wc -l <"$EVENTS_FILE" 2>/dev/null || echo 0)
+    if [ "$line_count" -gt "$EVENTS_MAX_LINES" ]; then
+        tmp="$RUN_DIR/.events.tmp.$$"
+        if tail -n 50 "$EVENTS_FILE" >"$tmp" 2>/dev/null && chmod 644 "$tmp" 2>/dev/null; then
+            mv -f "$tmp" "$EVENTS_FILE" 2>/dev/null || rm -f "$tmp"
+        else
+            rm -f "$tmp"
+        fi
     fi
 }
 
@@ -114,10 +128,15 @@ log() {
 # flattened; upgrade to length-prefixed records if messages ever need pipes.
 set_state() {
     local state="$1" msg="${2:-}" ts tmp
-    ts=$(cut -d' ' -f1 /proc/uptime | cut -d. -f1)
+    IFS=' .' read -r ts _ </proc/uptime 2>/dev/null || ts=0
     msg=$(printf '%s' "$msg" | tr '\n|' '  ')
     mkdir -p "$RUN_DIR" 2>/dev/null || true
     chmod 755 "$RUN_DIR" 2>/dev/null || true
+
+    case "$state" in
+    ERROR | DISCONNECTED | CHANNEL_UNSUPPORTED | STOPPED) STATE_FINALIZED=1 ;;
+    *) STATE_FINALIZED=0 ;;
+    esac
 
     # 1. Atomic state snapshot for CLI / inspection
     tmp="$RUN_DIR/.state.tmp.$$"
@@ -140,7 +159,7 @@ set_state() {
 # Only commands that touch the hotspot load the config; help and version work
 # for any user, even before create_ap is installed.
 load_config() {
-    local cmd conf_owner conf_perms
+    local cmd perm_info perm_rc
     for cmd in iw pgrep pkill create_ap flock ip systemctl stat cut sed awk; do
         if ! command -v "$cmd" >/dev/null 2>&1; then
             log "ERR" "Required command not found: $cmd. Run install.sh first."
@@ -148,19 +167,16 @@ load_config() {
         fi
     done
 
-    if [ -f "$CONFIG_FILE" ]; then
-        conf_owner=$(stat -c '%U' "$CONFIG_FILE" 2>/dev/null)
-        conf_perms=$(stat -c '%a' "$CONFIG_FILE" 2>/dev/null)
-        if [ "$conf_owner" != "root" ] || { [ "$conf_perms" != "640" ] && [ "$conf_perms" != "600" ]; }; then
-            log "ERR" "Config file $CONFIG_FILE has unsafe permissions ($conf_perms, owner=$conf_owner). Expected 600 or 640 root:*. Refusing to source."
-            exit 1
-        fi
-        # shellcheck disable=SC1090
-        source "$CONFIG_FILE"
-    else
+    perm_info=$(validate_config_permissions "$CONFIG_FILE") && perm_rc=0 || perm_rc=$?
+    if [ "$perm_rc" -eq 2 ]; then
         log "ERR" "Config file not found at $CONFIG_FILE. Run install.sh first."
         exit 1
+    elif [ "$perm_rc" -ne 0 ]; then
+        log "ERR" "Config file $CONFIG_FILE has unsafe permissions (${perm_info%|*}, owner=${perm_info#*|}). Expected 600 or 640 root:*. Refusing to source."
+        exit 1
     fi
+    # shellcheck disable=SC1090
+    source "$CONFIG_FILE"
 
     if [ -z "${SSID:-}" ] || [ -z "${PASSWORD:-}" ] || [ -z "${INTERFACE:-}" ]; then
         log "ERR" "Config file is missing required values (SSID, PASSWORD, INTERFACE)."
@@ -172,23 +188,6 @@ load_config() {
         log "WARN" "SUPPORTED_CHANNELS not found in config. Was install.sh v0.3 run? Using safe defaults."
         SUPPORTED_CHANNELS="1,2,3,4,5,6,7,8,9,10,11,36,40,44,48"
     fi
-}
-
-ac_online() {
-    if [ -n "${POWER_SUPPLY:-}" ] &&
-        [ -f "/sys/class/power_supply/$POWER_SUPPLY/online" ] &&
-        [ "$(cat "/sys/class/power_supply/$POWER_SUPPLY/online" 2>/dev/null)" = "1" ]; then
-        return 0
-    fi
-    local supply
-    shopt -s nullglob
-    for supply in /sys/class/power_supply/*; do
-        if [ -f "$supply/type" ] && grep -qE "^(Mains|USB)$" "$supply/type" &&
-            [ "$(cat "$supply/online" 2>/dev/null)" = "1" ]; then
-            return 0
-        fi
-    done
-    return 1
 }
 
 # --- create_ap Instance Tracking ---
@@ -286,18 +285,20 @@ snapshot_system_state() {
 # Put the captured baseline back. Only called when create_ap did not get to
 # clean up after itself, so it never races create_ap's own restore. Each part
 # is independent: a missing file means "could not capture", not "reset it".
+# Returns 1 when skipped because a foreign create_ap is active, 0 otherwise.
 restore_system_state() {
+    local own_pid="${1:-}" ap_iface="${2:-}"
     [ -d "$SNAP_DIR" ] || return 0
     # Another hotspot owns NAT right now; restoring would break it.
-    # Our own instance ($1) must be excluded: on the forced-teardown path we
-    # SIGKILL it moments earlier, and signal delivery is asynchronous, so it can
-    # still be visible to pgrep. Treating it as "another hotspot" would skip
+    # Our own instance ($own_pid) must be excluded: on the forced-teardown path
+    # we SIGKILL it moments earlier, and signal delivery is asynchronous, so it
+    # can still be visible to pgrep. Treating it as "another hotspot" would skip
     # the whole rollback and leave ip_forward and the NAT rules installed.
     local foreign_pids
-    foreign_pids=$(pgrep -f '(^|/)create_ap( |$)' 2>/dev/null | grep -vxF "${1:-}" || true)
+    foreign_pids=$(pgrep -f '(^|/)create_ap( |$)' 2>/dev/null | grep -vxF "$own_pid" || true)
     if [ -n "$foreign_pids" ]; then
         log "WARN" "Another create_ap is running; skipping network rollback."
-        return 0
+        return 1
     fi
     if [ -s "$SNAP_IPFORWARD" ]; then
         cat "$SNAP_IPFORWARD" >/proc/sys/net/ipv4/ip_forward 2>/dev/null ||
@@ -314,22 +315,36 @@ restore_system_state() {
                 log "ERR" "Failed to restore the iptables ruleset."
         fi
     fi
-    restore_nm_conf
+    restore_nm_conf "$ap_iface"
+    return 0
+}
+
+nm_mentions_iface() {
+    local file="$1" iface="$2" escaped
+    [ -n "$iface" ] && [ -f "$file" ] || return 1
+    escaped=$(escape_regex "$iface")
+    grep -Eq "(^|[=;,[:space:]])(interface-name:)?${escaped}([;,[:space:]]|$)" "$file" 2>/dev/null
 }
 
 # create_ap adds the interface to unmanaged-devices= in NetworkManager.conf.
-# Only rewrite the file when our interface is actually listed, so an unrelated
-# edit made while the hotspot was up is not clobbered.
+# Only rewrite the file when our physical or virtual AP interface is listed as
+# an anchored token, so unrelated entries (e.g. wlan01 when INTERFACE=wlan0)
+# or edits made while the hotspot was up are never clobbered.
 restore_nm_conf() {
+    local ap_iface="${1:-}"
     local nm_conf="/etc/NetworkManager/NetworkManager.conf"
+    local matched=1
+    if nm_mentions_iface "$nm_conf" "$INTERFACE" || nm_mentions_iface "$nm_conf" "$ap_iface"; then
+        matched=0
+    fi
     if [ -f "$SNAP_NM_ABSENT" ]; then
-        if grep -q "$INTERFACE" "$nm_conf" 2>/dev/null; then
+        if [ "$matched" -eq 0 ]; then
             rm -f "$nm_conf"
         fi
         return 0
     fi
     [ -f "$SNAP_NM" ] || return 0
-    grep -q "$INTERFACE" "$nm_conf" 2>/dev/null || return 0
+    [ "$matched" -eq 0 ] || return 0
     cp -p "$SNAP_NM" "$nm_conf" 2>/dev/null ||
         log "ERR" "Failed to restore $nm_conf."
 }
@@ -383,14 +398,6 @@ kill_descendants() {
     done <<<"$1"
 }
 
-# create_ap parses --config files with a plain `read` (no -r): backslashes
-# are dropped and leading/trailing whitespace is trimmed. Only values that
-# survive that unchanged can go through the file.
-config_safe_value() {
-    case "$1" in *\\*) return 1 ;; esac
-    [ "$1" = "${1#[[:space:]]}" ] && [ "$1" = "${1%[[:space:]]}" ]
-}
-
 # Write a root-only (0600) create_ap config so the passphrase never appears
 # on a command line, where any local user could read it via ps or
 # /proc/<pid>/cmdline.
@@ -412,20 +419,24 @@ write_create_ap_config() {
 launch_create_ap() {
     local ch="$1" confdir="" attempt
     ensure_run_dir
-    rm -f "$CONFDIR_FILE" "$IFACE_FILE"
+    rm -f "$CONFDIR_FILE" "$IFACE_FILE" "$SNAP_DIR/.clean"
     snapshot_system_state
     if write_create_ap_config "$ch"; then
-        create_ap --config "$AP_CONF" 9>&- &
+        create_ap --config "$AP_CONF" 7>&- 9>&- &
     else
         log "WARN" "SSID or password contains a backslash or leading/trailing spaces, which create_ap's config file cannot hold. Passing them on the command line instead (visible to local users via ps)."
-        create_ap "$INTERFACE" "$INTERFACE" "$SSID" "$PASSWORD" -c "$ch" 9>&- &
+        create_ap "$INTERFACE" "$INTERFACE" "$SSID" "$PASSWORD" -c "$ch" 7>&- 9>&- &
     fi
     CREATE_AP_PID=$!
     printf '%s\n' "$CREATE_AP_PID" >"$PID_FILE"
+    # Release control lock as soon as PID_FILE is written on initial start so
+    # an overlapping stop does not wait through confdir discovery.
+    release_ctrl_lock
     # Record the confdir as soon as create_ap creates it, so a crash during
     # startup still leaves a path to clean up. Bounded poll rather than a
     # fixed sleep: on a loaded system the directory may not exist yet.
     for ((attempt = 1; attempt <= CONFDIR_TICKS; attempt++)); do
+        [ -f "$STOP_FLAG" ] && break
         confdir=$(find_confdir "$CREATE_AP_PID") || confdir=""
         [ -n "$confdir" ] && break
         kill -0 "$CREATE_AP_PID" 2>/dev/null || break
@@ -440,6 +451,7 @@ wait_for_ap() {
     local attempt confdir ap_iface
     sleep 0.5
     for ((attempt = 1; attempt <= AP_START_TIMEOUT; attempt++)); do
+        [ -f "$STOP_FLAG" ] && return 1
         kill -0 "$CREATE_AP_PID" 2>/dev/null || return 1
         confdir=$(find_confdir "$CREATE_AP_PID") || confdir=""
         if [ -n "$confdir" ] && [ -f "$confdir/wifi_iface" ]; then
@@ -461,8 +473,11 @@ wait_for_ap() {
 # Ask our create_ap to stop and wait for it. create_ap's own cleanup restores
 # ip_forward, iptables and NetworkManager, so it must be allowed to finish
 # before anything else is removed.
+# Mode: "final" (default, discards snapshot) or "drift" (preserves snapshot
+# across channel-drift relaunch).
 stop_create_ap() {
-    local pid ap_iface confdir clean=0 tree i
+    local mode="${1:-final}"
+    local pid ap_iface confdir clean=0 restored=0 tree i
     pid=$(current_pid) || pid=""
     ap_iface=$(read_state "$IFACE_FILE")
     confdir=$(read_state "$CONFDIR_FILE")
@@ -485,12 +500,19 @@ stop_create_ap() {
             kill -KILL "$pid" 2>/dev/null || true
         fi
         kill_descendants "$tree"
+    elif [ -f "$SNAP_DIR/.clean" ]; then
+        # Previous drift stop exited cleanly and no relaunch has dirtied state.
+        clean=1
     fi
 
     # create_ap restores ip_forward, iptables and NetworkManager itself on a
     # clean exit. Only take over when it did not get the chance, so our
     # wholesale iptables restore never overwrites a clean one.
-    [ "$clean" -eq 1 ] || restore_system_state "$pid"
+    if [ "$clean" -eq 0 ]; then
+        if restore_system_state "$pid" "$ap_iface"; then
+            restored=1
+        fi
+    fi
 
     if [ "$clean" -eq 0 ] && confdir_is_removable "$confdir"; then
         rm -rf -- "$confdir"
@@ -506,13 +528,27 @@ stop_create_ap() {
     fi
 
     CREATE_AP_PID=""
-    discard_snapshot
+    if [ "$mode" = "drift" ]; then
+        if [ -d "$SNAP_DIR" ] && { [ "$clean" -eq 1 ] || [ "$restored" -eq 1 ]; }; then
+            : >"$SNAP_DIR/.clean"
+        fi
+    else
+        discard_snapshot
+    fi
     rm -f "$PID_FILE" "$CONFDIR_FILE" "$IFACE_FILE" "$AP_CONF"
 }
 
 cleanup() {
-    stop_create_ap
+    local had_ap=""
+    had_ap=$(current_pid) || had_ap=""
+    [ -n "$had_ap" ] || had_ap="$CREATE_AP_PID"
+    acquire_ctrl_lock
+    stop_create_ap final
+    if [ "$STATE_FINALIZED" -eq 0 ] && [ ! -f "$STOP_FLAG" ] && [ -n "$had_ap" ]; then
+        set_state "STOPPED" "Hotspot stopped"
+    fi
     rm -f "$STOP_FLAG"
+    release_ctrl_lock
 }
 
 detect_channel() {
@@ -537,13 +573,68 @@ upstream_state() {
     fi
 }
 
+check_drift_limit() {
+    local now="$1" cutoff t
+    local -a recent_drifts=()
+    [ "$DRIFT_MAX_RETRIES" -gt 0 ] || return 0
+    cutoff=$((now - DRIFT_WINDOW))
+    if [ "${#DRIFT_TIMES[@]}" -gt 0 ]; then
+        for t in "${DRIFT_TIMES[@]}"; do
+            [ "$t" -ge "$cutoff" ] && recent_drifts+=("$t")
+        done
+    fi
+    recent_drifts+=("$now")
+    DRIFT_TIMES=("${recent_drifts[@]}")
+    if [ "${#DRIFT_TIMES[@]}" -gt "$DRIFT_MAX_RETRIES" ]; then
+        log "ERR" "Upstream channel flapped ${#DRIFT_TIMES[@]} times within ${DRIFT_WINDOW}s (limit: $DRIFT_MAX_RETRIES). Stopping hotspot."
+        set_state "ERROR" "Hotspot stopped: upstream channel flapping"
+        return 1
+    fi
+    return 0
+}
+
+# Relaunch create_ap on $1 after a drift stop. Returns:
+#   0 = live, 1 = wait_for_ap crash, 2 = unsupported channel, 3 = stop requested.
+relaunch_on_channel() {
+    local target_ch="$1"
+    if [[ ",$SUPPORTED_CHANNELS," != *",$target_ch,"* ]]; then
+        log "ERR" "New channel $target_ch is unsupported for AP broadcast. Shutting down."
+        set_state "CHANNEL_UNSUPPORTED" "Hotspot stopped: channel $target_ch unsupported"
+        return 2
+    fi
+    CHANNEL="$target_ch"
+    acquire_ctrl_lock
+    if [ -f "$STOP_FLAG" ]; then
+        release_ctrl_lock
+        return 3
+    fi
+    launch_create_ap "$CHANNEL"
+    if ! wait_for_ap; then
+        if [ -f "$STOP_FLAG" ]; then
+            log "INFO" "create_ap stopped on request."
+            return 3
+        fi
+        log "ERR" "Failed to bring up AP on channel $CHANNEL within ${AP_START_TIMEOUT}s."
+        set_state "ERROR" "Hotspot stopped: AP re-init failed"
+        return 1
+    fi
+    log "INFO" "create_ap successfully restarted on channel $CHANNEL (pid $CREATE_AP_PID)."
+    set_state "LIVE" "Hotspot is live on channel $CHANNEL!"
+    return 0
+}
+
 # Watch the upstream link while the AP runs: follow channel changes, stop when
 # upstream is gone for good, stop when create_ap dies.
 monitor_hotspot() {
     local last_channel="$CHANNEL" down_since="" next_check=0 retries=0
-    local backoff="$UPSTREAM_BACKOFF" poll_int=2 now current_ch
+    local backoff="$UPSTREAM_BACKOFF" poll_int=2 now current_ch rc
+    DRIFT_TIMES=()
 
     while true; do
+        if [ -f "$STOP_FLAG" ]; then
+            log "INFO" "create_ap stopped on request."
+            return 0
+        fi
         if ! kill -0 "$CREATE_AP_PID" 2>/dev/null; then
             if [ -f "$STOP_FLAG" ]; then
                 log "INFO" "create_ap stopped on request."
@@ -554,7 +645,7 @@ monitor_hotspot() {
             return "$EXIT_CRASH"
         fi
 
-        now=$(cut -d' ' -f1 /proc/uptime | cut -d. -f1)
+        IFS=' .' read -r now _ </proc/uptime 2>/dev/null || now=0
         upstream_state
 
         if [ "$LINK_STATE" = "up" ]; then
@@ -573,8 +664,11 @@ monitor_hotspot() {
                     return 0
                 fi
 
+                check_drift_limit "$now" || return "$EXIT_UPSTREAM"
+
                 set_state "CHANNEL_DRIFT" "Hotspot restarting: channel changed to $current_ch"
-                stop_create_ap
+                stop_create_ap drift
+                [ -f "$STOP_FLAG" ] && return 0
 
                 # stop_create_ap can take AP_STOP_TIMEOUT seconds. The upstream
                 # may have dropped or moved again in that window, so re-read it
@@ -586,30 +680,21 @@ monitor_hotspot() {
                 fi
                 if [ "$CHANNEL" != "$current_ch" ]; then
                     log "WARN" "Upstream moved again ($current_ch -> $CHANNEL) during the switch."
-                    current_ch="$CHANNEL"
-                    if [[ ",$SUPPORTED_CHANNELS," != *",$current_ch,"* ]]; then
-                        log "ERR" "New channel $current_ch is unsupported for AP broadcast. Shutting down."
-                        set_state "CHANNEL_UNSUPPORTED" "Hotspot stopped: channel $current_ch unsupported"
-                        return 0
-                    fi
                 fi
 
-                CHANNEL="$current_ch"
-                last_channel="$current_ch"
-                launch_create_ap "$CHANNEL"
-                if ! wait_for_ap; then
-                    log "ERR" "Failed to bring up AP on channel $CHANNEL within ${AP_START_TIMEOUT}s."
-                    set_state "ERROR" "Hotspot stopped: AP re-init failed"
-                    return "$EXIT_CRASH"
-                fi
-                log "INFO" "create_ap successfully restarted on channel $CHANNEL (pid $CREATE_AP_PID)."
-                set_state "LIVE" "Hotspot is live on channel $CHANNEL!"
+                last_channel="$CHANNEL"
+                relaunch_on_channel "$CHANNEL"
+                rc=$?
+                [ "$rc" -eq 2 ] && return 0
+                [ "$rc" -eq 3 ] && return 0
+                [ "$rc" -ne 0 ] && return "$EXIT_CRASH"
             fi
         elif [ "$LINK_STATE" = "gone" ]; then
             # A failed iw call is a device-level problem. Re-check once so a
             # single transient error is not fatal, then stop.
             log "WARN" "iw failed on $INTERFACE. Re-checking in ${DEVICE_CONFIRM}s."
             sleep "$DEVICE_CONFIRM"
+            [ -f "$STOP_FLAG" ] && return 0
             upstream_state
             if [ "$LINK_STATE" = "gone" ]; then
                 log "ERR" "Interface $INTERFACE is unusable (iw exits non-zero). Was it renamed or removed? Shutting down hotspot."
@@ -621,10 +706,10 @@ monitor_hotspot() {
             next_check=0
             retries=0
         else
-            # Genuine disassociation: a roam or a dropped link. Hold the AP up
-            # through UPSTREAM_GRACE, then consume bounded backoff windows
-            # before tearing down. They are polled, not slept through, so a
-            # recovery is noticed within UPSTREAM_RECHECK.
+            # Genuine disassociation: on single-radio (#channels <= 1) cards, an
+            # active AP locks the radio to one channel so the STA cannot scan
+            # off-channel while ap0 is up. Hold briefly for same-channel roams,
+            # then free the radio for UPSTREAM_SCAN_WAIT seconds before giving up.
             if [ -z "$down_since" ]; then
                 down_since="$now"
                 retries=0
@@ -632,8 +717,63 @@ monitor_hotspot() {
                 poll_int="$UPSTREAM_POLL"
             elif [ "$now" -ge "$next_check" ]; then
                 if [ "$retries" -ge "$UPSTREAM_RETRIES" ]; then
-                    log "ERR" "Upstream Wi-Fi disconnected permanently. Shutting down hotspot."
+                    local reconnected=0 scan_i
+                    if [ "$UPSTREAM_SCAN_WAIT" -gt 0 ]; then
+                        log "WARN" "Upstream still down; temporarily stopping AP for up to ${UPSTREAM_SCAN_WAIT}s to allow off-channel scan."
+                        stop_create_ap drift
+                        if command -v nmcli >/dev/null 2>&1; then
+                            nmcli device wifi rescan ifname "$INTERFACE" >/dev/null 2>&1 || true
+                        fi
+                        for ((scan_i = 0; scan_i < UPSTREAM_SCAN_WAIT; scan_i++)); do
+                            [ -f "$STOP_FLAG" ] && return 0
+                            upstream_state
+                            if [ "$LINK_STATE" = "gone" ]; then
+                                sleep "$DEVICE_CONFIRM"
+                                [ -f "$STOP_FLAG" ] && return 0
+                                upstream_state
+                                if [ "$LINK_STATE" = "gone" ]; then
+                                    set_state "DISCONNECTED" "Hotspot stopped: interface $INTERFACE is gone"
+                                    log "ERR" "Interface $INTERFACE is unusable (iw exits non-zero). Was it renamed or removed? Shutting down hotspot."
+                                    return "$EXIT_UPSTREAM"
+                                fi
+                            elif [ "$LINK_STATE" = "up" ] && detect_channel; then
+                                reconnected=1
+                                break
+                            fi
+                            sleep 1
+                        done
+                    fi
+                    if [ "$reconnected" -eq 1 ]; then
+                        if [[ ",$SUPPORTED_CHANNELS," != *",$CHANNEL,"* ]]; then
+                            log "ERR" "New channel $CHANNEL is unsupported for AP broadcast. Shutting down."
+                            set_state "CHANNEL_UNSUPPORTED" "Hotspot stopped: channel $CHANNEL unsupported"
+                            return 0
+                        fi
+                        IFS=' .' read -r now _ </proc/uptime 2>/dev/null || now=0
+                        check_drift_limit "$now" || return "$EXIT_UPSTREAM"
+                        if [ "$CHANNEL" != "$last_channel" ]; then
+                            log "INFO" "Upstream reconnected on channel $CHANNEL (was $last_channel); relaunching AP."
+                            set_state "CHANNEL_DRIFT" "Hotspot restarting: channel changed to $CHANNEL"
+                        else
+                            log "INFO" "Upstream reconnected on channel $CHANNEL during scan; relaunching AP."
+                            set_state "STARTING" "Restarting hotspot on channel $CHANNEL..."
+                        fi
+                        last_channel="$CHANNEL"
+                        relaunch_on_channel "$CHANNEL"
+                        rc=$?
+                        [ "$rc" -eq 2 ] && return 0
+                        [ "$rc" -eq 3 ] && return 0
+                        [ "$rc" -ne 0 ] && return "$EXIT_CRASH"
+                        down_since=""
+                        retries=0
+                        next_check=0
+                        backoff="$UPSTREAM_BACKOFF"
+                        poll_int="$UPSTREAM_POLL"
+                        sleep "$poll_int"
+                        continue
+                    fi
                     set_state "DISCONNECTED" "Hotspot stopped: upstream Wi-Fi disconnected"
+                    log "ERR" "Upstream Wi-Fi disconnected permanently. Shutting down hotspot."
                     return "$EXIT_UPSTREAM"
                 fi
                 retries=$((retries + 1))
@@ -663,8 +803,24 @@ set_daemon_traps() {
 # No EXIT trap on purpose: stop_create_ap has already run synchronously on
 # the normal path, so only abnormal signals need handling here.
 set_client_traps() {
-    trap 'stop_create_ap; exit 130' INT
-    trap 'stop_create_ap; exit 0' TERM
+    trap 'stop_create_ap final; release_ctrl_lock; exit 130' INT
+    trap 'stop_create_ap final; release_ctrl_lock; exit 0' TERM
+}
+
+foreign_create_ap_running() {
+    local escaped_if f pid
+    escaped_if=$(escape_regex "$INTERFACE")
+    if pgrep -f "(^|/)create_ap[[:space:]].*[[:space:]]${escaped_if}([[:space:]]|$)" >/dev/null 2>&1; then
+        return 0
+    fi
+    for f in "/tmp/create_ap.${INTERFACE}.conf."*/pid; do
+        [ -f "$f" ] || continue
+        pid=$(cat "$f" 2>/dev/null || true)
+        if is_create_ap_pid "$pid"; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 start_hotspot() {
@@ -680,17 +836,18 @@ start_hotspot() {
         exit 0
     }
 
+    acquire_ctrl_lock
+
     # Leftover from an earlier run of ours (e.g. a killed foreground session)
     if [ -n "$(current_pid)" ]; then
         log "WARN" "Stopping stale create_ap from a previous run..."
-        stop_create_ap
+        stop_create_ap final
     fi
 
-    local escaped_if
-    escaped_if=$(escape_regex "$INTERFACE")
-    if pgrep -f "create_ap.*[[:space:]]${escaped_if}([[:space:]]|$)" >/dev/null; then
+    if foreign_create_ap_running; then
         log "WARN" "create_ap is already running on $INTERFACE (started outside Fiero?). Not touching it."
         log "WARN" "Stop it first, e.g.: sudo create_ap --stop $INTERFACE"
+        release_ctrl_lock
         set_state "ERROR" "Hotspot not started: another hotspot is already running on $INTERFACE"
         exit 0
     fi
@@ -700,23 +857,28 @@ start_hotspot() {
     # A snapshot from an earlier run describes a machine state that no longer
     # exists; never let it be applied to this one.
     discard_snapshot
+    prune_events
 
     # trap fires on normal exit and on SIGINT/SIGTERM; cleanup is idempotent
     set_daemon_traps
 
     log "INFO" "Starting hotspot process..."
 
-    refresh_supported_channels
+    if refresh_supported_channels "$INTERFACE"; then
+        log "INFO" "Using live channel list: $SUPPORTED_CHANNELS"
+    fi
 
     if ! detect_channel; then
         log "ERR" "Could not detect WiFi channel on $INTERFACE. Aborting."
         set_state "DISCONNECTED" "Hotspot could not start: no upstream Wi-Fi detected"
+        release_ctrl_lock
         exit 0
     fi
 
     if [[ ",$SUPPORTED_CHANNELS," != *",$CHANNEL,"* ]]; then
         log "ERR" "Channel $CHANNEL is not supported for AP broadcast on this hardware. Aborting."
         set_state "CHANNEL_UNSUPPORTED" "Hotspot could not start: Channel $CHANNEL is unsupported"
+        release_ctrl_lock
         exit 0
     fi
 
@@ -726,6 +888,10 @@ start_hotspot() {
     launch_create_ap "$CHANNEL"
 
     if ! wait_for_ap; then
+        if [ -f "$STOP_FLAG" ]; then
+            log "INFO" "create_ap stopped on request."
+            exit 0
+        fi
         if kill -0 "$CREATE_AP_PID" 2>/dev/null; then
             log "ERR" "create_ap failed to start (pid $CREATE_AP_PID, no AP within ${AP_START_TIMEOUT}s)."
         else
@@ -761,16 +927,41 @@ stop_hotspot() {
         log "WARN" "systemctl stop failed. Falling back to direct process teardown."
     fi
 
+    acquire_ctrl_lock
     ensure_run_dir
     touch "$STOP_FLAG"
     log "INFO" "Stopping hotspot..."
-    stop_create_ap
+    stop_create_ap final
 
-    if ac_online; then
+    if ac_online /sys/class/power_supply; then
         set_state "STOPPED" "Hotspot stopped manually"
     else
         set_state "STOPPED" "Hotspot stopped (charger unplugged)"
     fi
+    release_ctrl_lock
+}
+
+restart_hotspot() {
+    if [ "$EUID" -ne 0 ]; then
+        log "ERR" "Restarting the hotspot requires root. Run: sudo fiero-hotspot restart"
+        exit 1
+    fi
+    load_config
+    if [ -z "${INVOCATION_ID:-}" ] && systemctl is-active --quiet fiero-hotspot.service 2>/dev/null; then
+        log "INFO" "Restarting fiero-hotspot.service..."
+        systemctl restart fiero-hotspot.service
+        exit $?
+    fi
+    if [ -n "$(current_pid)" ]; then
+        acquire_ctrl_lock
+        ensure_run_dir
+        touch "$STOP_FLAG"
+        log "INFO" "Stopping running hotspot before restart..."
+        stop_create_ap final
+        set_state "STOPPED" "Hotspot restarting"
+        release_ctrl_lock
+    fi
+    start_hotspot
 }
 
 status_hotspot() {
@@ -801,14 +992,14 @@ status_hotspot() {
             ap_channel="$CH"
             ap_freq="$FREQ"
         fi
-        client_count=$(iw dev "$ap_iface" station dump 2>/dev/null | grep -c "^Station ")
+        client_count=$(iw dev "$ap_iface" station dump 2>/dev/null | grep -c "^Station " || true)
     else
         ap_channel="-"
         ap_freq="-"
         client_count=0
     fi
 
-    if ac_online; then
+    if ac_online /sys/class/power_supply; then
         ac_status="Connected"
     else
         ac_status="Battery"
@@ -857,7 +1048,7 @@ clients_hotspot() {
 
     # The service runs with a private /tmp; /proc/<pid>/root reaches the
     # create_ap process's own view of it from outside the sandbox.
-    local -A mac_to_ip mac_to_host
+    local -A mac_to_ip=() mac_to_host=()
     local lease_file
     confdir=$(read_state "$CONFDIR_FILE")
     for lease_file in /var/lib/misc/dnsmasq.leases "/proc/$pid/root$confdir/dnsmasq.leases"; do
@@ -866,8 +1057,10 @@ clients_hotspot() {
         fi
         [ -f "$lease_file" ] || continue
         while IFS=' ' read -r _expiry mac ip hostname _rest; do
-            mac_to_ip["$mac"]="$ip"
-            if [ -n "$hostname" ] && [ "$hostname" != "*" ]; then
+            [ -n "${mac:-}" ] || continue
+            mac="${mac,,}"
+            mac_to_ip["$mac"]="${ip:--}"
+            if [ -n "${hostname:-}" ] && [ "$hostname" != "*" ]; then
                 mac_to_host["$mac"]="$hostname"
             fi
         done <"$lease_file"
@@ -876,7 +1069,25 @@ clients_hotspot() {
     local station_output
     station_output=$(iw dev "$ap_iface" station dump 2>/dev/null)
 
-    if [ -z "$station_output" ]; then
+    # iw prints "\tsignal:  \t-45 [-47, -46] dBm" (two spaces, a tab, and an
+    # optional per-chain list), so match any whitespace and stop at the number.
+    local current_mac="" line
+    local -a rows=()
+    local station_re='^Station ([0-9a-fA-F:]+)'
+    local signal_re='^[[:space:]]*signal:[[:space:]]+(-?[0-9]+)'
+    while IFS= read -r line; do
+        if [[ "$line" =~ $station_re ]]; then
+            current_mac="${BASH_REMATCH[1],,}"
+        elif [[ "$line" =~ $signal_re ]]; then
+            [ -n "$current_mac" ] || continue
+            local signal="${BASH_REMATCH[1]}"
+            local ip="${mac_to_ip[$current_mac]:--}"
+            local host="${mac_to_host[$current_mac]:--}"
+            rows+=("$(printf "  %-17s %-10s %-15s %s" "$current_mac" "${signal} dBm" "$ip" "$host")")
+        fi
+    done <<<"$station_output"
+
+    if [ "${#rows[@]}" -eq 0 ]; then
         log "INFO" "No clients connected."
         exit 0
     fi
@@ -884,38 +1095,47 @@ clients_hotspot() {
     printf "=== Fiero Hotspot Clients ===\n"
     printf "  %-17s %-10s %-15s %s\n" "MAC" "Signal" "IP" "Hostname"
     printf "  %-17s %-10s %-15s %s\n" "─────────────────" "──────────" "───────────────" "─────────────"
-
-    # iw prints "\tsignal:  \t-45 [-47, -46] dBm" (two spaces, a tab, and an
-    # optional per-chain list), so match any whitespace and stop at the number.
-    local current_mac="" line
-    local station_re='^Station ([0-9a-fA-F:]+)'
-    local signal_re='^[[:space:]]*signal:[[:space:]]+(-?[0-9]+)'
-    while IFS= read -r line; do
-        if [[ "$line" =~ $station_re ]]; then
-            current_mac="${BASH_REMATCH[1]}"
-        elif [[ "$line" =~ $signal_re ]]; then
-            [ -n "$current_mac" ] || continue
-            local signal="${BASH_REMATCH[1]}"
-            local ip="${mac_to_ip[$current_mac]:--}"
-            local host="${mac_to_host[$current_mac]:--}"
-            printf "  %-17s %-10s %-15s %s\n" "$current_mac" "${signal} dBm" "$ip" "$host"
-        fi
-    done <<<"$station_output"
+    printf '%s\n' "${rows[@]}"
 }
 
 update_auto_prompt() {
-    local val="$1"
-    if grep -q '^AUTO_PROMPT=' "$CONFIG_FILE" 2>/dev/null; then
-        sed -i "s/^AUTO_PROMPT=.*/AUTO_PROMPT='${val}'/" "$CONFIG_FILE"
-    else
-        echo "AUTO_PROMPT='${val}'" >>"$CONFIG_FILE"
+    local val="$1" target="${TARGET_USER:-${SUDO_USER:-root}}"
+    local tmp="${CONFIG_FILE}.tmp.$$" line replaced=0
+    if ! (
+        umask 077
+        {
+            while IFS= read -r line || [ -n "$line" ]; do
+                if [[ "$line" == AUTO_PROMPT=* ]]; then
+                    printf "AUTO_PROMPT='%s'\n" "$val"
+                    replaced=1
+                else
+                    printf '%s\n' "$line"
+                fi
+            done <"$CONFIG_FILE"
+            if [ "$replaced" -eq 0 ]; then
+                printf "AUTO_PROMPT='%s'\n" "$val"
+            fi
+        } >"$tmp"
+    ); then
+        rm -f "$tmp"
+        log "ERR" "Failed to stage updated config $tmp."
+        exit 1
     fi
-    local target="${TARGET_USER:-${SUDO_USER:-root}}"
-    chown root:"$target" "$CONFIG_FILE" 2>/dev/null || {
+    if ! chown root:"$target" "$tmp" 2>/dev/null; then
+        rm -f "$tmp"
         log "ERR" "Failed to set owner on $CONFIG_FILE to root:$target."
         exit 1
+    fi
+    chmod 640 "$tmp" 2>/dev/null || {
+        rm -f "$tmp"
+        log "ERR" "Failed to set permissions on $tmp."
+        exit 1
     }
-    chmod 640 "$CONFIG_FILE" 2>/dev/null || true
+    mv -f "$tmp" "$CONFIG_FILE" 2>/dev/null || {
+        rm -f "$tmp"
+        log "ERR" "Failed to replace $CONFIG_FILE."
+        exit 1
+    }
 }
 
 mode_hotspot() {
@@ -965,14 +1185,163 @@ mode_hotspot() {
     esac
 }
 
+phy_supports_ap_sta() {
+    local phy="$1"
+    iw phy "$phy" info 2>/dev/null | awk '
+        /valid interface combinations:/ { in_combo = 1; next }
+        in_combo && /^[^[:space:]]/ { in_combo = 0 }
+        in_combo {
+            if ($0 ~ /^[[:space:]]*\*/) {
+                if (has_sta && has_ap) { found = 1 }
+                has_sta = 0; has_ap = 0
+            }
+            if ($0 ~ /#\{[^}]*(^|[^[:alnum:]_])managed([^[:alnum:]_]|$)[^}]*\}[[:space:]]*<=[[:space:]]*[1-9]/) has_sta = 1
+            if ($0 ~ /#\{[^}]*(^|[^[:alnum:]_\/])AP([^[:alnum:]_\/]|$)[^}]*\}[[:space:]]*<=[[:space:]]*[1-9]/) has_ap = 1
+        }
+        END {
+            if (has_sta && has_ap) found = 1
+            exit(found ? 0 : 1)
+        }
+    '
+}
+
+doctor_hotspot() {
+    if [ "$EUID" -ne 0 ]; then
+        log "ERR" "Running diagnostics requires root. Run: sudo fiero-hotspot doctor"
+        exit 1
+    fi
+
+    local pass_cnt=0 warn_cnt=0 fail_cnt=0
+    local cmd missing=() perm_info perm_rc phy uid
+
+    printf "=== Fiero Hotspot Diagnostics ===\n"
+    doc_pass() { pass_cnt=$((pass_cnt + 1)); printf "  [PASS] %s\n" "$1"; }
+    doc_warn() { warn_cnt=$((warn_cnt + 1)); printf "  [WARN] %s\n" "$1"; }
+    doc_fail() { fail_cnt=$((fail_cnt + 1)); printf "  [FAIL] %s\n" "$1"; }
+
+    for cmd in iw pgrep pkill create_ap hostapd dnsmasq iptables flock ip systemctl stat cut sed awk notify-send; do
+        command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+    done
+    if [ "${#missing[@]}" -eq 0 ]; then
+        doc_pass "All required runtime dependencies found"
+    else
+        doc_fail "Missing commands: ${missing[*]}"
+    fi
+
+    doc_pass "Shared library loaded: $COMMON_LIB"
+
+    perm_info=$(validate_config_permissions "$CONFIG_FILE") && perm_rc=0 || perm_rc=$?
+    if [ "$perm_rc" -eq 0 ]; then
+        doc_pass "Config $CONFIG_FILE permissions (${perm_info:-ok}) and root ownership"
+        # shellcheck disable=SC1090
+        source "$CONFIG_FILE"
+        if [ -n "${SSID:-}" ] && [ -n "${PASSWORD:-}" ] && [ -n "${INTERFACE:-}" ]; then
+            doc_pass "Config contains required keys (INTERFACE=$INTERFACE, SSID=$SSID)"
+        else
+            doc_fail "Config is missing required values (SSID, PASSWORD, INTERFACE)"
+        fi
+        if config_safe_value "${SSID:-}" && config_safe_value "${PASSWORD:-}"; then
+            doc_pass "Credentials compatible with create_ap --config (hidden from ps)"
+        else
+            doc_warn "SSID or PASSWORD has backslashes or edge spaces (will pass on argv)"
+        fi
+    elif [ "$perm_rc" -eq 2 ]; then
+        doc_fail "Config file not found at $CONFIG_FILE"
+    else
+        doc_fail "Config $CONFIG_FILE has unsafe permissions (${perm_info%|*}, owner=${perm_info#*|})"
+    fi
+
+    if [ -n "${INTERFACE:-}" ] && iw dev "$INTERFACE" info >/dev/null 2>&1; then
+        doc_pass "Wireless interface $INTERFACE is present"
+        phy=$(iw dev "$INTERFACE" info 2>/dev/null | awk '/wiphy/{print "phy"$2; exit}')
+        if [ -n "$phy" ] && phy_supports_ap_sta "$phy"; then
+            doc_pass "Hardware ($phy) supports simultaneous managed + AP mode"
+        else
+            doc_fail "Hardware (${phy:-unknown}) did not advertise simultaneous managed + AP support"
+        fi
+        if iw dev "$INTERFACE" link 2>/dev/null | grep -q "Connected to"; then
+            if refresh_supported_channels "$INTERFACE"; then :; fi
+            if get_channel "$INTERFACE"; then
+                if [[ ",${SUPPORTED_CHANNELS:-}," == *",$CH,"* ]]; then
+                    doc_pass "Upstream Wi-Fi connected on supported channel $CH (${FREQ} MHz)"
+                else
+                    doc_warn "Upstream Wi-Fi connected on unsupported/restricted channel $CH (${FREQ} MHz)"
+                fi
+            else
+                doc_warn "Upstream Wi-Fi connected, but channel could not be parsed"
+            fi
+        else
+            doc_warn "Upstream Wi-Fi on $INTERFACE is currently disconnected"
+        fi
+    elif [ -n "${INTERFACE:-}" ]; then
+        doc_fail "Configured wireless interface $INTERFACE not found via iw"
+    fi
+
+    if command -v rfkill >/dev/null 2>&1 && rfkill list wifi 2>/dev/null | grep -qiE '(Soft|Hard) blocked: yes'; then
+        doc_fail "Wi-Fi is rfkill-blocked (run: rfkill unblock wifi)"
+    else
+        doc_pass "No rfkill Wi-Fi blocks detected"
+    fi
+
+    if ac_online /sys/class/power_supply; then
+        doc_pass "AC/USB-PD power supply currently online"
+    else
+        doc_warn "AC power offline (on battery)"
+    fi
+
+    if [ -f /etc/systemd/system/fiero-hotspot.service ]; then
+        doc_pass "Systemd unit installed (/etc/systemd/system/fiero-hotspot.service)"
+    else
+        doc_warn "Systemd unit not installed at /etc/systemd/system/fiero-hotspot.service"
+    fi
+
+    if [ -f /etc/udev/rules.d/99-fiero-hotspot.rules ]; then
+        if grep -q -- '--property=KillMode=process' /etc/udev/rules.d/99-fiero-hotspot.rules; then
+            doc_pass "udev rule installed with KillMode=process"
+        else
+            doc_warn "udev rule missing --property=KillMode=process"
+        fi
+    else
+        doc_warn "udev rule not installed at /etc/udev/rules.d/99-fiero-hotspot.rules"
+    fi
+
+    if [ -f /etc/sudoers.d/fiero-hotspot ]; then
+        if command -v visudo >/dev/null 2>&1 && visudo -cf /etc/sudoers.d/fiero-hotspot >/dev/null 2>&1; then
+            doc_pass "sudoers drop-in valid (/etc/sudoers.d/fiero-hotspot)"
+        else
+            doc_fail "sudoers drop-in failed visudo validation"
+        fi
+    else
+        doc_warn "sudoers drop-in not installed at /etc/sudoers.d/fiero-hotspot"
+    fi
+
+    if [ -n "${TARGET_USER:-}" ] && uid=$(id -u "$TARGET_USER" 2>/dev/null); then
+        if [ -S "/run/user/$uid/bus" ]; then
+            doc_pass "User D-Bus session bus active (/run/user/$uid/bus)"
+        else
+            doc_warn "User D-Bus bus absent (/run/user/$uid/bus); desktop prompts unavailable"
+        fi
+    fi
+
+    if [ -n "${INTERFACE:-}" ] && foreign_create_ap_running && [ -z "$(current_pid)" ]; then
+        doc_warn "A foreign create_ap instance appears active on $INTERFACE"
+    fi
+
+    printf '%s\n' "----------------------------------------"
+    printf "  Summary: %d passed, %d warning(s), %d failure(s)\n" "$pass_cnt" "$warn_cnt" "$fail_cnt"
+    [ "$fail_cnt" -eq 0 ]
+}
+
 usage() {
-    printf "Usage: fiero-hotspot {start|stop|status|clients|mode|version|help}\n"
+    printf "Usage: fiero-hotspot {start|stop|restart|status|clients|mode|doctor|version|help}\n"
     printf "\n"
     printf "  start    Start the hotspot daemon\n"
     printf "  stop     Stop the hotspot daemon\n"
+    printf "  restart  Restart the hotspot daemon\n"
     printf "  status   Show hotspot status dashboard\n"
     printf "  clients  List connected clients\n"
     printf "  mode     Toggle or set trigger mode (auto|manual)\n"
+    printf "  doctor   Run hardware, permission, and integration diagnostics\n"
     printf "  version  Show version information (also: -v, --version)\n"
     printf "  help     Show this help message\n"
 }
@@ -980,9 +1349,11 @@ usage() {
 case "${1:-}" in
 start) start_hotspot ;;
 stop) stop_hotspot ;;
+restart) restart_hotspot ;;
 status) status_hotspot ;;
 clients) clients_hotspot ;;
 mode | toggle) mode_hotspot "${2:-}" ;;
+doctor) doctor_hotspot ;;
 version | -v | --version)
     printf "fiero-hotspot v%s\n" "$VERSION"
     ;;

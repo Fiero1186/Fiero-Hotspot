@@ -35,8 +35,9 @@ RuntimeDirectoryMode=0755
 # when the service stops, so no stale create_ap directories survive a crash.
 PrivateTmp=true
 ProtectSystem=strict
-# ProtectHome=read-only locks /home and /root.
-ProtectHome=read-only
+# ProtectHome=true blocks access to /home and /root completely.
+ProtectHome=true
+KeyringMode=private
 # create_ap writes unmanaged-devices= into NetworkManager.conf so that
 # NetworkManager leaves the virtual AP interface alone. The "-" prefix keeps
 # the unit working on systems without /etc/NetworkManager.

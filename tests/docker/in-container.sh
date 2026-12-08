@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Entry point inside the test container (see tests/run.sh).
+# Entry point inside the test container (see tests/docker/run.sh).
 set -uo pipefail
 
 if [ "${FIERO_TEST_CONTAINER:-}" != "1" ]; then
-    echo "Refusing to run outside the test container. Use tests/run.sh." >&2
+    echo "Refusing to run outside the test container. Use tests/docker/run.sh." >&2
     exit 1
 fi
 
@@ -12,9 +12,8 @@ rc=0
 
 if [ "$#" -eq 0 ]; then
     echo "=== ShellCheck ==="
-    # Same exclusions as audit.sh (intentional idioms in test_harness.sh).
-    if shellcheck -x -e SC1090,SC1091,SC2009,SC2015,SC2016,SC2329 \
-        ./*.sh tests/*.sh tests/mocks/*; then
+    if shellcheck -x ./fiero-hotspot.sh ./fiero-prompt.sh ./install.sh ./uninstall.sh ./tests/audit.sh ./tests/live/test_harness.sh ./lib/*.sh ./tests/docker/*.sh ./tests/docker/mocks/* &&
+        shellcheck -s bash -x ./tests/docker/helpers.bash; then
         echo "clean"
     else
         rc=1
@@ -28,10 +27,10 @@ if [ "$#" -eq 0 ]; then
         rc=1
     fi
 
-    suites=(tests/daemon.bats tests/prompt.bats tests/install.bats)
+    suites=(tests/docker/daemon.bats tests/docker/prompt.bats tests/docker/install.bats)
 else
     suites=()
-    for name in "$@"; do suites+=("tests/$name.bats"); done
+    for name in "$@"; do suites+=("tests/docker/$name.bats"); done
 fi
 
 echo

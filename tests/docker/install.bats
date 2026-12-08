@@ -12,7 +12,7 @@ setup_file() {
     install_mocks
     id tester >/dev/null 2>&1 || useradd -m tester
     # Written via /fake-power, read by install.sh at /sys/class/power_supply
-    # (see tests/run.sh).
+    # (see tests/docker/run.sh).
     mkdir -p /fake-power/AC /etc/udev/rules.d /etc/systemd/system
     echo Mains >/fake-power/AC/type
     rm -rf "$WORK"
@@ -111,7 +111,28 @@ install_as_tester() {
     [ "$status" -eq 0 ]
     [ -f /etc/fiero-hotspot.conf ]
     [ ! -e /etc/sudoers.d/fiero-hotspot ]
+    [ ! -d /usr/local/lib/fiero-hotspot ]
     run bash "$WORK/uninstall.sh"
     [ "$status" -eq 0 ]
     [ ! -e /etc/fiero-hotspot.conf ]
+}
+
+@test "install --update refreshes binaries and common library non-interactively" {
+    install_as_tester "$ANSWERS"
+    before=$(sha256sum /etc/fiero-hotspot.conf)
+    rm -f /usr/local/bin/fiero-hotspot /usr/local/lib/fiero-hotspot/common.sh
+    run env -u SUDO_USER bash "$WORK/install.sh" --update
+    [ "$status" -eq 0 ]
+    [ "$(sha256sum /etc/fiero-hotspot.conf)" = "$before" ]
+    [ -x /usr/local/bin/fiero-hotspot ]
+    [ -f /usr/local/lib/fiero-hotspot/common.sh ]
+    [ "$(stat -c '%a' /usr/local/lib/fiero-hotspot/common.sh)" = "644" ]
+}
+
+@test "install --update rejects unsafe config permissions" {
+    install_as_tester "$ANSWERS"
+    chmod 644 /etc/fiero-hotspot.conf
+    run bash "$WORK/install.sh" --update
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"unsafe permissions"* ]]
 }

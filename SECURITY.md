@@ -30,21 +30,22 @@ At runtime it is handed to `create_ap` through `/run/fiero-hotspot/create_ap.con
 
 ### Root Daemon Requirement
 
-The service runs as root to perform NAT routing via `iptables` and network configuration. With the systemd sandboxing in `fiero-hotspot.service` it has an exposure score of **3.4 OK** (previously 4.2; `systemd-analyze security fiero-hotspot.service`), now with `NoNewPrivileges=true` and `RestrictRealtime=true` active. Capabilities are bounded to `CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SETGID CAP_SETUID`. `CAP_SETGID`/`CAP_SETUID` are retained **solely** because `dnsmasq` drops to the `nobody` group/user — without them it aborts with `failed to change group-id to nobody: Operation not permitted` and `create_ap` tears the AP down. Nothing in Fiero-Hotspot itself uses them. `CAP_KILL`, `CAP_DAC_OVERRIDE`, `CAP_SYS_RESOURCE`, `CAP_CHOWN` and `CAP_AUDIT_WRITE` remain fully dropped. The daemon no longer switches users or opens PAM sessions: user-facing desktop notifications are emitted by the unprivileged `fiero-prompt watch` daemon, which reads the world-readable IPC files (`/run/fiero-hotspot/state`, `/run/fiero-hotspot/events`, mode `0644` in a mode `0755` directory) and calls `notify-send` from the user's own session.
+The service runs as root to perform NAT routing via `iptables` and network configuration. With the systemd sandboxing in `fiero-hotspot.service` it has an exposure score of **3.3 OK** (previously 3.4 OK; `systemd-analyze security fiero-hotspot.service`), now with `ProtectHome=true`, `KeyringMode=private`, `NoNewPrivileges=true`, and `RestrictRealtime=true` active. Capabilities are bounded to `CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SETGID CAP_SETUID`. `CAP_SETGID`/`CAP_SETUID` are retained **solely** because `dnsmasq` drops to the `nobody` group/user — without them it aborts with `failed to change group-id to nobody: Operation not permitted` and `create_ap` tears the AP down. Nothing in Fiero-Hotspot itself uses them. `CAP_KILL`, `CAP_DAC_OVERRIDE`, `CAP_SYS_RESOURCE`, `CAP_CHOWN` and `CAP_AUDIT_WRITE` remain fully dropped. The daemon no longer switches users or opens PAM sessions: user-facing desktop notifications are emitted by the unprivileged `fiero-prompt watch` daemon, which reads the world-readable IPC files (`/run/fiero-hotspot/state`, `/run/fiero-hotspot/events`, mode `0644` in a mode `0755` directory) and calls `notify-send` from the user's own session.
 
 ### Instance Lock Isolation
 
-Three non-blocking `flock` locks serialise the long-running components, each on a distinct file descriptor:
+Four `flock` locks serialise the daemon and prompt components, each on a distinct file descriptor:
 
 | FD | Path | Held by | Protects |
 |----|------|---------|----------|
-| `9` | `/run/fiero-hotspot.lock` | daemon, entire lifetime | two daemons racing on one interface. Only `start` takes it; `stop`, `status`, `clients`, `mode` do not |
-| `8` | `$XDG_RUNTIME_DIR/fiero-prompt.watch.lock` | watcher, entire lifetime | exactly one event watcher per user session |
-| `9` | `$XDG_RUNTIME_DIR/fiero-prompt.lock` | prompt, debounce step only | the AC-state read/compare/write. Deliberately **not** held while a notification is on screen |
+| `9` | `/run/fiero-hotspot.lock` | daemon, entire lifetime (`flock -n`) | two daemons racing on one interface. Only `start` takes it; `stop`, `status`, `clients`, `mode`, `doctor` do not |
+| `7` | `/run/fiero-hotspot.ctrl.lock` | `start` startup, `stop`, `cleanup` (`flock -w 30`) | serialises startup PID publication, `STOP_FLAG` teardown, and final `cleanup` |
+| `8` | `$XDG_RUNTIME_DIR/fiero-prompt.watch.lock` | watcher, entire lifetime (`flock -n`) | exactly one event watcher per user session |
+| `9` | `$XDG_RUNTIME_DIR/fiero-prompt.lock` | prompt, debounce step only (`flock -w 5`) | the AC-state read/compare/write. Deliberately **not** held while a notification is on screen |
 
-All three use `flock -n`, so a duplicate invocation exits `0` immediately rather than blocking. `stop` deliberately does not take the instance lock, so a manual stop can overlap a starting daemon; that case is coordinated by the `stopping` flag file and the PID file instead.
+Duplicate long-lived invocations exit `0` immediately rather than blocking. `stop` deliberately does not take `/run/fiero-hotspot.lock` (FD `9`), so a manual stop can overlap a running or starting daemon; FD `7` serialises the critical sections around `$STOP_FLAG` and `$PID_FILE`.
 
-**Descriptor scoping is load-bearing.** Both `create_ap` launch paths pass `9>&-`, closing the lock descriptor in the child. Without it, a surviving `create_ap` keeps the lock held after the daemon dies and every later `start` falsely reports "Another instance is running". The watcher's `tail` coprocess is spawned with `8>&-` for the same reason.
+**Descriptor scoping is load-bearing.** Both `create_ap` launch paths pass `7>&- 9>&-`, closing the lock descriptors in the child. Without it, a surviving `create_ap` keeps the lock held after the daemon dies and every later `start` falsely reports "Another instance is running". The watcher's `tail` coprocess is spawned with `8>&-` for the same reason, and `watch_events` traps `EXIT`/`TERM`/`INT` and polls the session bus/lock file every 30 seconds so `tail` is never orphaned and post-logout watchers exit cleanly even on idle event streams.
 
 The watcher runs `tail -n0 -F` as a **coprocess** rather than the left side of a pipeline specifically so it can be killed. With `tail | while`, a vanished D-Bus socket only ends the reader: `tail` keeps blocking on the idle event file, the shell stays in the pipeline `wait` holding fd `8`, and the lock is never released — so no new watcher could ever start.
 
@@ -77,9 +78,11 @@ The collected tree is reaped with `TERM`, a 1 second pause, then `KILL`. When no
 - **The watcher reads defensively**: `while IFS='|' read -r state msg _` binds the first two fields and discards the rest, and the state string is matched against a fixed `case` list. An unrecognised state simply falls through to default urgency rather than being interpolated into a command.
 - **`tail` is not used in a pipeline** by the watcher (see above), and the unprivileged script uses `nullglob` so an absent power-supply glob expands to nothing rather than a literal pattern.
 
-### Config File Sourcing
+### Config File & Shared Library Sourcing
 
-`/etc/fiero-hotspot.conf` is sourced as root by `fiero-hotspot.sh` and as the target user by `fiero-prompt.sh`. Both refuse to source it unless it is owned by root with mode `640` or `600`. It must never be world-readable or writable by anyone but root.
+`/etc/fiero-hotspot.conf` is sourced as root by `fiero-hotspot.sh`, `install.sh` (`KEEP_CONFIG=1`), and as the target user by `fiero-prompt.sh`. All three refuse to source it unless it is owned by root with mode `640` or `600`. It must never be world-readable or writable by anyone but root. `fiero-hotspot mode` updates `AUTO_PROMPT` by writing a new temporary file under `umask 077`, setting `root:<target>` and mode `640`, and atomically renaming it into place—never exposing the WPA2 passphrase via `sed -i`.
+
+Shared helpers live in `/usr/local/lib/fiero-hotspot/common.sh` (`0644 root:root`); `fiero-hotspot.sh` rejects any library path that is group/world-writable or (when installed under `/usr/local/lib/fiero-hotspot/`) not owned by `root`.
 
 ### sudoers Drop-in
 

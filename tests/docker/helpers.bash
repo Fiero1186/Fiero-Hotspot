@@ -2,9 +2,10 @@
 #
 # These tests replace system commands (iw, create_ap, systemctl, sudo, ...)
 # with test doubles and write /etc/fiero-hotspot.conf, so they must only ever
-# run inside the throwaway container started by tests/run.sh.
+# run inside the throwaway container started by tests/docker/run.sh.
 
-REPO="${REPO:-/src}"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+REPO="${REPO:-$REPO_ROOT}"
 M=/tmp/mock-state
 FH="$REPO/fiero-hotspot.sh"
 
@@ -19,25 +20,25 @@ refute() {
 
 require_container() {
     if [ "${FIERO_TEST_CONTAINER:-}" != "1" ]; then
-        echo "Refusing to run: these tests modify the system. Use tests/run.sh." >&2
+        echo "Refusing to run: these tests modify the system. Use tests/docker/run.sh." >&2
         return 1
     fi
-    # tests/run.sh mounts one scratch volume at both paths (fake charger).
+    # tests/docker/run.sh mounts one scratch volume at both paths (fake charger).
     if [ ! -d /fake-power ] || ! mountpoint -q /sys/class/power_supply; then
-        echo "Fake charger volume missing: start the tests with tests/run.sh." >&2
+        echo "Fake charger volume missing: start the tests with tests/docker/run.sh." >&2
         return 1
     fi
 }
 
 install_mocks() {
     local m
-    for m in create_ap iw ip systemctl sudo udevadm iptables-save iptables-restore; do
-        install -m 755 "$REPO/tests/mocks/$m" "/usr/local/bin/$m"
+    for m in create_ap iw ip systemctl sudo udevadm iptables-save iptables-restore nmcli; do
+        install -m 755 "$REPO/tests/docker/mocks/$m" "/usr/local/bin/$m"
     done
     for m in hostapd dnsmasq iptables; do
-        install -m 755 "$REPO/tests/mocks/stub" "/usr/local/bin/$m"
+        install -m 755 "$REPO/tests/docker/mocks/stub" "/usr/local/bin/$m"
     done
-    install -m 755 "$REPO/tests/mocks/notify-send" /usr/bin/notify-send
+    install -m 755 "$REPO/tests/docker/mocks/notify-send" /usr/bin/notify-send
 }
 
 # Match only the test doubles. A broad `pkill -f hostapd` would also kill
@@ -50,7 +51,7 @@ kill_doubles() {
 reset_state() {
     kill_doubles
     sleep 0.3
-    rm -rf "$M" /tmp/create_ap.* /run/fiero-hotspot /run/fiero-hotspot.lock
+    rm -rf "$M" /tmp/create_ap.* /run/fiero-hotspot /run/fiero-hotspot.lock /run/fiero-hotspot.ctrl.lock
     mkdir -p "$M"
 }
 
@@ -75,8 +76,7 @@ start_daemon() {
     wait_for_log "is live" "$M/start.log" 10
 }
 
-stop_daemon() {
-    bash "$FH" stop >"$M/stop.log" 2>&1
+wait_daemon_exit() {
     local pid
     pid=$(cat "$M/main.pid" 2>/dev/null) || return 0
     for _ in $(seq 1 100); do
@@ -84,6 +84,11 @@ stop_daemon() {
         sleep 0.2
     done
     return 1
+}
+
+stop_daemon() {
+    bash "$FH" stop >"$M/stop.log" 2>&1
+    wait_daemon_exit
 }
 
 # wait_for_log <text> <file> <seconds>

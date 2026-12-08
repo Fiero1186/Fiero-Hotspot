@@ -1,0 +1,4 @@
+#!/bin/bash
+# Test double for nmcli: records calls only.
+echo "nmcli $*" >>/tmp/mock-state/events
+exit 0

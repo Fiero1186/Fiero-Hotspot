@@ -4,7 +4,31 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.3.0] - 2026-12-08
+
+### Added
+- **Shared library `lib/common.sh` (`/usr/local/lib/fiero-hotspot/common.sh`)**: consolidated `log`, `shquote`, `escape_regex`, `has_non_printable_ascii`, `config_safe_value`, `freq_to_channel`, `parse_channel_from_info_line`, `get_channel`, `detect_wifi_interfaces`, `parse_supported_channels`, `refresh_supported_channels`, `ac_online`, and `validate_config_permissions` across `fiero-hotspot.sh`, `fiero-prompt.sh`, `install.sh`, and `tests/live/test_harness.sh`.
+- **Control lock (`/run/fiero-hotspot.ctrl.lock`, FD `7`)**: serialises `start` startup `$PID_FILE` creation, `stop`, and `cleanup` traps without blocking on the daemon lifetime lock (FD `9`).
+- **Channel-drift flap rate limiter**: bounds runaway channel-drift restarts (`DRIFT_MAX_RETRIES=5` within `DRIFT_WINDOW=120` seconds by default), emitting `ERROR` and exiting `75` if exceeded.
+- **New CLI subcommands `doctor` and `restart`**: `sudo fiero-hotspot doctor` performs a read-only hardware concurrency, permission, and integration audit; `sudo fiero-hotspot restart` restarts cleanly via systemd or direct teardown/relaunch.
+- **Installer `--update` flag and transactional rollback**: refreshes installed scripts, shared library, systemd unit, udev rule, and sudoers drop-in non-interactively while preserving valid configs, and restores backed-up install targets if `visudo` or deployment fails.
+- **Expanded `bats` test coverage**: added regression tests for snapshot preservation across channel drift, anchored `restore_nm_conf`, drift flap bounding, atomic `mode` updates, malformed/uppercase `clients` leases, `stop` during `DEVICE_CONFIRM`, `--config` foreign `create_ap` detection, `doctor`, watcher `SIGTERM` / idle bus-loss teardown, and `install.sh --update`.
+
+### Changed
+- **Fast upstream-loss detection and radio-free off-channel drift recovery (~17s total, down from 85s)**: tightened defaults to `UPSTREAM_GRACE=5`, `UPSTREAM_RETRIES=2`, `UPSTREAM_BACKOFF=2`, `UPSTREAM_RECHECK=1`, and added `UPSTREAM_SCAN_WAIT=6` so an active `ap0` no longer locks single-radio cards off-channel for 85s; after 11s `ap0` is stopped in `drift` mode to let NetworkManager scan/re-associate for up to 6s before giving up (`DISCONNECTED`, exit `75`) or relaunching on the new channel.
+- **`fiero-hotspot.service` tightened to `3.3 OK`**: switched `ProtectHome=read-only` to `ProtectHome=true` and added `KeyringMode=private`.
+- **Test suite reorganized**: moved `audit.sh` to `tests/audit.sh`, `test_harness.sh` to `tests/live/test_harness.sh`, and Docker/bats files (`Dockerfile`, `run.sh`, `in-container.sh`, `helpers.bash`, `*.bats`, `mocks/`) to `tests/docker/`.
+- **Zero-fork uptime reads and strict ShellCheck**: `/proc/uptime` reads and `ac_online` now use pure bash builtins; global ShellCheck `-e` exclusions were removed from `tests/audit.sh` and `tests/docker/in-container.sh`.
+- **`tests/live/test_harness.sh` Phases 4–7**: replaced drifted hand-copied replicas with direct sourcing of `lib/common.sh`.
+
+### Fixed
+- **Snapshot corruption on channel drift**: `stop_create_ap drift` now preserves `/run/fiero-hotspot/snapshot` and marks clean drift teardowns with `snapshot/.clean` so subsequent drift relaunches keep the true pre-daemon baseline and aborted drift paths avoid double-restoring.
+- **`restore_nm_conf` substring collision & virtual AP matching**: anchored interface matching prevents `wlan0` from matching `wlan01` and checks both `$INTERFACE` and `$ap_iface` (e.g. `ap0`).
+- **World-readable passphrase race in `fiero-hotspot mode`**: `update_auto_prompt` now stages updates under `umask 077`, sets `root:<target>` and `640`, and atomically `mv -f`s into `/etc/fiero-hotspot.conf` instead of running `sed -i`.
+- **`clients_hotspot` blank-lease crash & case sensitivity**: skips empty MAC fields (preventing `bash: bad array subscript`) and normalizes MAC lookups to lowercase.
+- **Watcher orphan `tail` & post-logout leak**: `fiero-prompt watch` now traps `EXIT`/`TERM`/`INT` to reap its `tail -n0 -F` coprocess and uses `read -t 30` to detect vanished session buses or unlinked lock files even on idle event streams.
+- **Overlapping `start`/`stop` & `DEVICE_CONFIRM` races**: `$STOP_FLAG` is polled across `wait_for_ap`, `monitor_hotspot`, and after `DEVICE_CONFIRM` sleep so a requested stop is never overwritten with `ERROR` or `DISCONNECTED`.
+- **`uninstall.sh` runtime cleanup**: removes `/usr/local/lib/fiero-hotspot`, `/run/fiero-hotspot.ctrl.lock`, and `/run/user/*/fiero-prompt.watch.lock`.
 
 ## [2.2.0] - 2026-09-30
 
