@@ -38,6 +38,9 @@ install_as_tester() {
     visudo -cf /etc/sudoers.d/fiero-hotspot
     [ ! -e /etc/sudoers.d/.fiero-hotspot.tmp ]
     [ -x /usr/local/bin/fiero-hotspot ]
+    grep -q "su tester -c /usr/local/bin/fiero-prompt" /etc/udev/rules.d/99-fiero-hotspot.rules
+    grep -qx "udevadm control --reload-rules" "$M/events"
+    refute grep -q "udevadm trigger" "$M/events"
 }
 
 @test "the udev rule keeps the event watcher alive past the transient unit" {
@@ -112,9 +115,14 @@ install_as_tester() {
     [ -f /etc/fiero-hotspot.conf ]
     [ ! -e /etc/sudoers.d/fiero-hotspot ]
     [ ! -d /usr/local/lib/fiero-hotspot ]
+    grep -qx "udevadm control --reload-rules" "$M/events"
+    grep -qx "systemctl daemon-reload" "$M/events"
+    : >"$M/events"
     run bash "$WORK/uninstall.sh"
     [ "$status" -eq 0 ]
     [ ! -e /etc/fiero-hotspot.conf ]
+    refute grep -q "udevadm control --reload-rules" "$M/events"
+    refute grep -q "systemctl daemon-reload" "$M/events"
 }
 
 @test "install --update refreshes binaries and common library non-interactively" {

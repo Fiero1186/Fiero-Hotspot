@@ -25,6 +25,10 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
+# Static PATH: root must never resolve binaries from caller-controlled dirs
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
+
 # Secret-bearing files (config with WPA passphrase, sudoers drop-in) must never
 # be world-readable, even for the instant between creation and chmod.
 umask 077
@@ -115,6 +119,7 @@ SUDOERS_FILE="/etc/sudoers.d/fiero-hotspot"
 # stays inert until it has been validated and renamed into place.
 SUDOERS_TMP="/etc/sudoers.d/.fiero-hotspot.tmp"
 CONFIG_TMP="${CONFIG_PATH}.tmp.$$"
+UDEV_TMP=""
 BACKUP_DIR=""
 DEPLOY_COMMITTED=0
 
@@ -131,6 +136,9 @@ cleanup_install() {
     local rc=$?
     set +e
     rm -f "$SUDOERS_TMP" "$CONFIG_TMP"
+    if [ -n "$UDEV_TMP" ]; then
+        rm -f "$UDEV_TMP"
+    fi
     if [ "$DEPLOY_COMMITTED" -eq 0 ] && [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
         local idx p
         for idx in "${!DEPLOY_PATHS[@]}"; do
@@ -221,8 +229,6 @@ if [ "$KEEP_CONFIG" -eq 1 ]; then
 fi
 TARGET_UID=$(id -u "$TARGET_USER")
 
-snapshot_deploy_targets
-
 if [ "$KEEP_CONFIG" -eq 0 ]; then
     # ---------------------------------------------------------
     # 3. INTERFACE & HARDWARE DISCOVERY
@@ -250,21 +256,31 @@ if [ "$KEEP_CONFIG" -eq 0 ]; then
     fi
 
     POWER_SUPPLY=""
+    usb_supply=""
+    supply_type=""
+    restore_nullglob=0
+    shopt -q nullglob || restore_nullglob=1
+    shopt -s nullglob
     for supply in /sys/class/power_supply/*; do
-        if [ -f "$supply/type" ] && grep -q "^Mains$" "$supply/type"; then
-            POWER_SUPPLY=$(basename "$supply")
-            break
-        fi
-    done
-    # USB-C Power Delivery chargers (UCSI) register as type=USB, not Mains.
-    if [ -z "$POWER_SUPPLY" ]; then
-        for supply in /sys/class/power_supply/*; do
-            if [ -f "$supply/type" ] && grep -q "^USB$" "$supply/type"; then
-                POWER_SUPPLY=$(basename "$supply")
+        [ -f "$supply/type" ] || continue
+        supply_type=""
+        IFS= read -r supply_type <"$supply/type" 2>/dev/null || true
+        case "$supply_type" in
+            Mains)
+                POWER_SUPPLY="${supply##*/}"
                 break
-            fi
-        done
+                ;;
+            USB)
+                if [ -z "$usb_supply" ]; then
+                    usb_supply="${supply##*/}"
+                fi
+                ;;
+        esac
+    done
+    if [ "$restore_nullglob" -eq 1 ]; then
+        shopt -u nullglob
     fi
+    POWER_SUPPLY="${POWER_SUPPLY:-$usb_supply}"
 
     if [ -z "$POWER_SUPPLY" ]; then
         echo "Could not detect the AC power supply name."
@@ -377,6 +393,7 @@ if [ "$KEEP_CONFIG" -eq 0 ]; then
     # ---------------------------------------------------------
     # 6. CONFIGURATION
     # ---------------------------------------------------------
+    snapshot_deploy_targets
     cat >"$CONFIG_TMP" <<EOF
 SSID=$(shquote "$SSID")
 PASSWORD=$(shquote "$PASSWORD")
@@ -399,6 +416,9 @@ fi
 # ---------------------------------------------------------
 # 7. DEPLOYMENT
 # ---------------------------------------------------------
+if [ -z "$BACKUP_DIR" ]; then
+    snapshot_deploy_targets
+fi
 install -d -m 755 -o root -g root /usr/local/lib/fiero-hotspot
 install -m 644 -o root -g root "$SRC_DIR/lib/common.sh" /usr/local/lib/fiero-hotspot/common.sh
 echo "Installed shared library to /usr/local/lib/fiero-hotspot/common.sh (permissions 644)."
@@ -412,9 +432,13 @@ echo "Installed script to /usr/local/bin/fiero-prompt (permissions 755)."
 install -m 644 -o root -g root "$SRC_DIR/fiero-hotspot.service" /etc/systemd/system/fiero-hotspot.service
 echo "Installed systemd unit to /etc/systemd/system/fiero-hotspot.service"
 
-install -m 644 -o root -g root "$SRC_DIR/99-fiero-hotspot.rules" /etc/udev/rules.d/99-fiero-hotspot.rules
+UDEV_TMP=$(mktemp /tmp/fiero-udev.XXXXXX)
 escaped_target=$(printf '%s' "$TARGET_USER" | sed 's/[&/\]/\\&/g')
-sed -i "s/@TARGET_USER@/${escaped_target}/g" /etc/udev/rules.d/99-fiero-hotspot.rules
+sed "s/@TARGET_USER@/${escaped_target}/g" "$SRC_DIR/99-fiero-hotspot.rules" >"$UDEV_TMP"
+install -d -m 755 -o root -g root /etc/udev/rules.d
+install -m 644 -o root -g root "$UDEV_TMP" /etc/udev/rules.d/99-fiero-hotspot.rules
+rm -f "$UDEV_TMP"
+UDEV_TMP=""
 echo "Installed udev rule to /etc/udev/rules.d/99-fiero-hotspot.rules"
 
 # Validate before installing: a broken file in /etc/sudoers.d breaks sudo
@@ -440,7 +464,6 @@ echo "Installed sudoers drop-in to $SUDOERS_FILE (permissions 440)."
 DEPLOY_COMMITTED=1
 
 udevadm control --reload-rules
-udevadm trigger --subsystem-match=power_supply --action=change
 systemctl daemon-reload
 
 echo

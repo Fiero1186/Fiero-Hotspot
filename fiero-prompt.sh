@@ -20,12 +20,12 @@ PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export PATH
 
 # --- Event watcher mode: `fiero-prompt watch` ---
-# Unprivileged daemon that tails /run/fiero-hotspot/events (tail -F rides the
-# kernel inotify: zero CPU wakeups while idle) and raises desktop
-# notifications. The root daemon never touches D-Bus; it only appends
-# STATE|MSG|CHANNEL|TS records.
+# Unprivileged daemon that tails /run/fiero-hotspot/events (tail -F uses
+# kernel inotify for event reads, with a 30s read -t liveness check on the
+# user bus and lock) and raises desktop notifications. The root daemon never
+# touches D-Bus; it only appends STATE|MSG|CHANNEL|TS records.
 watch_events() {
-    local watch_lock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/fiero-prompt.watch.lock"
+    local watch_lock="${XDG_RUNTIME_DIR:-/run/user/$EUID}/fiero-prompt.watch.lock"
     local event_file="/run/fiero-hotspot/events"
     local state msg urgency
 
@@ -35,7 +35,7 @@ watch_events() {
     # The daemon's RuntimeDirectory owns this path; create only best-effort
     # (foreground runs, fresh installs) - tail -F picks the file up whenever
     # it appears.
-    mkdir -p "$(dirname "$event_file")" 2>/dev/null || true
+    [ -d "${event_file%/*}" ] || mkdir -p "${event_file%/*}" 2>/dev/null || true
     touch "$event_file" 2>/dev/null || true
 
     # tail runs as a coprocess rather than the left side of a pipeline so the
@@ -43,7 +43,7 @@ watch_events() {
     # ends the reader: tail keeps blocking on the (idle) event file, this
     # shell stays in the pipeline wait holding fd 8, and the flock is never
     # released - so no new watcher can ever start.
-    coproc TAILER { exec tail -n0 -F "$event_file" 2>/dev/null; }
+    coproc TAILER { exec tail -n0 -F "$event_file" 8>&- 2>/dev/null; }
     local tail_pid="$TAILER_PID"
     local poll_s="${FIERO_WATCH_POLL:-30}"
     local read_rc=0
@@ -64,7 +64,7 @@ watch_events() {
             esac
             /usr/bin/notify-send -a "Fiero Hotspot" "Hotspot" "$msg" \
                 --icon=network-wireless \
-                --urgency="$urgency" 2>/dev/null || true
+                --urgency="$urgency" 8>&- 2>/dev/null || true
         else
             read_rc=$?
             # read returns >128 on timeout; anything <=128 is EOF/pipe close.
@@ -85,7 +85,7 @@ watch_events() {
 }
 
 if [ "${1:-}" = "watch" ]; then
-    USER_BUS="/run/user/$(id -u)/bus"
+    USER_BUS="/run/user/$EUID/bus"
     [ -S "$USER_BUS" ] || exit 0
     # udev -> systemd-run -> su hands us a stripped environment with no
     # XDG_RUNTIME_DIR, so libnotify cannot fall back to $XDG_RUNTIME_DIR/bus.
@@ -95,7 +95,8 @@ if [ "${1:-}" = "watch" ]; then
     exit 0
 fi
 
-SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+[[ "${BASH_SOURCE[0]}" == */* ]] && _src_dir="${BASH_SOURCE[0]%/*}" || _src_dir="."
+SCRIPT_DIR=$(cd "$_src_dir" && pwd)
 if [ -f "$SCRIPT_DIR/lib/common.sh" ]; then
     COMMON_LIB="$SCRIPT_DIR/lib/common.sh"
 elif [ -f "/usr/local/lib/fiero-hotspot/common.sh" ]; then
@@ -110,7 +111,7 @@ source "$COMMON_LIB"
 # Serialises the debounce/supersede step below. Held only for that step, not
 # while the notification is on screen, so a charger flip during an open
 # prompt can still reach the code that cancels the stale prompt.
-USER_LOCK="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/fiero-prompt.lock"
+USER_LOCK="${XDG_RUNTIME_DIR:-/run/user/$EUID}/fiero-prompt.lock"
 
 CONFIG_FILE="/etc/fiero-hotspot.conf"
 perm_info=$(validate_config_permissions "$CONFIG_FILE") && perm_rc=0 || perm_rc=$?
@@ -122,10 +123,9 @@ elif [ "$perm_rc" -eq 1 ]; then
     exit 0
 fi
 
-INTERFACE="${INTERFACE:-$(detect_wifi_interfaces | head -n1)}"
 SUPPORTED_CHANNELS="${SUPPORTED_CHANNELS:-1,2,3,4,5,6,7,8,9,10,11,36,40,44,48}"
 
-USER_BUS="/run/user/$(id -u)/bus"
+USER_BUS="/run/user/$EUID/bus"
 if [ ! -S "$USER_BUS" ]; then
     echo "[WARN] D-Bus session bus not found at $USER_BUS; skipping desktop notification." >&2
     exit 0
@@ -135,14 +135,23 @@ export DBUS_SESSION_BUS_ADDRESS
 
 # One detached watcher per user session: it survives this process and keeps
 # translating daemon state events into desktop notifications (flock-guarded,
-# so only the first spawn wins). Fds 8/9 are closed so it never inherits a
-# held lock.
-command -v setsid >/dev/null 2>&1 && setsid --fork bash "${BASH_SOURCE[0]}" watch >/dev/null 2>&1 <&- 3>&- 8>&- 9>&-
+# so only the first spawn wins). Probe the lock first to skip setsid+bash on
+# steady-state events; fds 8/9 are closed so it never inherits a held lock.
+watch_lock="${XDG_RUNTIME_DIR:-/run/user/$EUID}/fiero-prompt.watch.lock"
+if command -v setsid >/dev/null 2>&1; then
+    [ -d "${watch_lock%/*}" ] || mkdir -p "${watch_lock%/*}" 2>/dev/null || true
+    if (
+        exec 8>"$watch_lock"
+        flock -n 8
+    ) 2>/dev/null; then
+        setsid --fork bash "${BASH_SOURCE[0]}" watch >/dev/null 2>&1 <&- 3>&- 8>&- 9>&-
+    fi
+fi
 
 if [ "${AUTO_PROMPT:-true}" != "true" ]; then
     exit 0
 fi
-STATE_FILE="/run/user/$(id -u)/fiero-prompt.state"
+STATE_FILE="/run/user/$EUID/fiero-prompt.state"
 COOLDOWN=11
 
 if ac_online /sys/class/power_supply; then
@@ -154,18 +163,19 @@ fi
 # --- Timestamp cooldown debounce: udev power events fire in clusters 1-3s apart.
 # The state file persists (never deleted) so duplicate events stay blocked even if
 # the user clicks an action immediately after our run.
-mkdir -p "$(dirname "$STATE_FILE")" 2>/dev/null || true
+[ -d "${STATE_FILE%/*}" ] || mkdir -p "${STATE_FILE%/*}" 2>/dev/null || true
 exec 9>"$USER_LOCK"
 if ! flock -w 5 9; then
     exit 0
 fi
-now=$(date +%s 2>/dev/null)
+printf -v now '%(%s)T' -1
 [[ "${now:-}" =~ ^[0-9]+$ ]] || exit 0
 
 if [ -f "$STATE_FILE" ]; then
-    old_ts=$(cut -d: -f1 "$STATE_FILE")
-    old_state=$(cut -d: -f2 "$STATE_FILE")
-    old_pid=$(cut -d: -f3 "$STATE_FILE")
+    old_ts=""
+    old_state=""
+    old_pid=""
+    IFS=: read -r old_ts old_state old_pid _ <"$STATE_FILE" 2>/dev/null || true
 
     # Only trust well-formed numeric fields from the user-writable state file
     if [[ "${old_pid:-}" =~ ^[0-9]+$ ]] && [[ "${old_ts:-}" =~ ^[0-9]+$ ]]; then
@@ -177,7 +187,8 @@ if [ -f "$STATE_FILE" ]; then
             # Power state flipped while a prompt was pending -> kill it and its
             # notify-send child so the stale fallback never executes.
             if [ -d "/proc/$old_pid" ]; then
-                old_comm=$(cat "/proc/$old_pid/comm" 2>/dev/null || true)
+                old_comm=""
+                IFS= read -r old_comm <"/proc/$old_pid/comm" 2>/dev/null || true
                 if [[ "$old_comm" == fiero-prompt* ]]; then
                     pkill -P "$old_pid" 2>/dev/null || true
                     kill "$old_pid" 2>/dev/null || true
@@ -193,7 +204,9 @@ exec 9>&-
 
 # A newer charger event may have replaced this prompt while it was open.
 still_current() {
-    [ "$(cut -d: -f3 "$STATE_FILE" 2>/dev/null)" = "$$" ]
+    local cur_pid=""
+    IFS=: read -r _ _ cur_pid _ <"$STATE_FILE" 2>/dev/null || true
+    [ "$cur_pid" = "$$" ]
 }
 
 # --- Service state awareness: don't prompt when there is nothing to do.
@@ -208,16 +221,20 @@ if [ "$current_state" = "offline" ] && ! systemctl is-active --quiet fiero-hotsp
 fi
 
 if [ "$current_state" = "online" ]; then
+    if [ -z "${INTERFACE:-}" ]; then
+        INTERFACE=$(detect_wifi_interfaces | head -n1)
+    fi
     refresh_supported_channels "$INTERFACE" || true
     CURRENT_CHANNEL=""
     link_out=$(iw dev "$INTERFACE" link 2>/dev/null || true)
-    if printf '%s' "$link_out" | grep -q "Connected to"; then
-        if get_channel "$INTERFACE"; then
-            CURRENT_CHANNEL="$CH"
+    if [[ "$link_out" == *"Connected to"* ]]; then
+        if [[ "$link_out" =~ freq:[[:space:]]*([0-9]+(\.[0-9]+)?) ]]; then
+            if _freq_to_channel "${BASH_REMATCH[1]}"; then
+                CURRENT_CHANNEL="$CH"
+            fi
         fi
-        if [ -z "$CURRENT_CHANNEL" ]; then
-            CURRENT_FREQ=$(printf '%s\n' "$link_out" | grep -oE 'freq: [0-9]+(\.[0-9]+)?' | awk '{print $2}')
-            [ -n "$CURRENT_FREQ" ] && CURRENT_CHANNEL=$(freq_to_channel "$CURRENT_FREQ")
+        if [ -z "$CURRENT_CHANNEL" ] && get_channel "$INTERFACE"; then
+            CURRENT_CHANNEL="$CH"
         fi
     fi
 

@@ -70,6 +70,7 @@ AUTO_STOP_ON_TIMEOUT='true'
 #   UPSTREAM_SCAN_WAIT (6)   seconds to wait with AP stopped so STA can scan/re-associate (0 = disable)
 #   DRIFT_MAX_RETRIES  (5)   max channel-drift restarts within DRIFT_WINDOW (0 = unlimited)
 #   DRIFT_WINDOW       (120) sliding window in seconds for DRIFT_MAX_RETRIES
+#   EVENTS_MAX_LINES   (500) max lines kept in /run/fiero-hotspot/events before startup pruning
 #
 # With the defaults the daemon holds the AP for ~11s (5 + 2 + 4), then unlocks
 # the radio for up to 6s (~17s total) to recover from off-channel drift before

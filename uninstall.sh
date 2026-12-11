@@ -6,6 +6,10 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
+# Static PATH: root must never resolve binaries from caller-controlled dirs
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
+
 KEEP_CONFIG=0
 case "${1:-}" in
     --keep-config) KEEP_CONFIG=1 ;;
@@ -18,7 +22,8 @@ esac
 
 echo "=== Fiero Hotspot Uninstaller ==="
 
-if systemctl list-unit-files | grep -q "^fiero-hotspot.service"; then
+if [ -e /etc/systemd/system/fiero-hotspot.service ] ||
+    systemctl list-unit-files fiero-hotspot.service --no-legend 2>/dev/null | grep -q .; then
     systemctl stop fiero-hotspot.service >/dev/null 2>&1 || true
     systemctl disable fiero-hotspot.service >/dev/null 2>&1 || true
     echo "Stopped and disabled fiero-hotspot.service"
@@ -26,7 +31,9 @@ fi
 
 # A hotspot started by hand (sudo fiero-hotspot start) is not a systemd unit;
 # stop it cleanly so create_ap can restore ip_forward and NetworkManager.
-if [ -x /usr/local/bin/fiero-hotspot ]; then
+if [ -x /usr/local/bin/fiero-hotspot ] &&
+    { [ -s /run/fiero-hotspot/create_ap.pid ] ||
+        { [ -f /run/fiero-hotspot.lock ] && ! flock -n /run/fiero-hotspot.lock true; }; }; then
     /usr/local/bin/fiero-hotspot stop >/dev/null 2>&1 || true
 fi
 
@@ -50,9 +57,17 @@ else
     echo "Removed /etc/fiero-hotspot.conf"
 fi
 
+had_unit=0
+if [ -e /etc/systemd/system/fiero-hotspot.service ]; then
+    had_unit=1
+fi
 rm -f /etc/systemd/system/fiero-hotspot.service
 echo "Removed /etc/systemd/system/fiero-hotspot.service"
 
+had_udev_rule=0
+if [ -e /etc/udev/rules.d/99-fiero-hotspot.rules ]; then
+    had_udev_rule=1
+fi
 rm -f /etc/udev/rules.d/99-fiero-hotspot.rules
 echo "Removed /etc/udev/rules.d/99-fiero-hotspot.rules"
 
@@ -63,8 +78,12 @@ rm -f /run/user/*/fiero-prompt.lock /run/user/*/fiero-prompt.state /run/user/*/f
 # service's are in its private /tmp, and others may belong to another tool.
 echo "Cleaned runtime state and lock files"
 
-udevadm control --reload-rules
-systemctl daemon-reload
+if [ "$had_udev_rule" -eq 1 ]; then
+    udevadm control --reload-rules
+fi
+if [ "$had_unit" -eq 1 ]; then
+    systemctl daemon-reload
+fi
 
 echo
 echo "Uninstallation complete."

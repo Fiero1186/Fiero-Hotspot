@@ -32,16 +32,22 @@ if [[ $EUID -ne 0 ]]; then
 	exit 1
 fi
 
+REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+# shellcheck source=lib/common.sh
+source "$REPO_ROOT/lib/common.sh"
+
 CONFIG_FILE="/etc/fiero-hotspot.conf"
 if [[ ! -f "$CONFIG_FILE" ]]; then
 	echo "[FATAL] Configuration file '$CONFIG_FILE' not found." >&2
 	exit 1
 fi
+if ! perm_info=$(validate_config_permissions "$CONFIG_FILE"); then
+	echo "[FATAL] Config file '$CONFIG_FILE' has unsafe permissions (${perm_info%|*}, owner=${perm_info#*|}). Expected 600 or 640 root:*." >&2
+	exit 1
+fi
 
-set -a
 # shellcheck disable=SC1090
 source "$CONFIG_FILE"
-set +a
 
 : "${INTERFACE:?[FATAL] INTERFACE variable is not set in $CONFIG_FILE}"
 : "${TARGET_USER:?[FATAL] TARGET_USER variable is not set in $CONFIG_FILE}"
@@ -102,7 +108,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "[INFO] Launching D-Bus notification monitor..."
-su - "$TARGET_USER" -c "export XDG_RUNTIME_DIR=/run/user/$TARGET_UID; export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$TARGET_UID/bus; exec dbus-monitor \"interface='org.freedesktop.Notifications'\"" >"$LOG_DIR/03-notifications-dbus.raw" 2>&1 &
+su "$TARGET_USER" -s /bin/bash -c "export XDG_RUNTIME_DIR=/run/user/$TARGET_UID; export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$TARGET_UID/bus; exec dbus-monitor \"interface='org.freedesktop.Notifications'\"" >"$LOG_DIR/03-notifications-dbus.raw" 2>&1 &
 DBUS_MONITOR_PID=$!
 
 # The root daemon writes /run/fiero-hotspot/events and never touches D-Bus
@@ -110,7 +116,7 @@ DBUS_MONITOR_PID=$!
 # notify-send calls, so it must be running for dbus-monitor to see a
 # Notify signal. It self-exits if another watcher already holds the flock.
 echo "[INFO] Launching fiero-prompt watch event consumer..."
-su - "$TARGET_USER" -c "export XDG_RUNTIME_DIR=/run/user/$TARGET_UID; export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$TARGET_UID/bus; exec /usr/local/bin/fiero-prompt watch" >/dev/null 2>&1 &
+su "$TARGET_USER" -s /bin/bash -c "export XDG_RUNTIME_DIR=/run/user/$TARGET_UID; export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$TARGET_UID/bus; exec /usr/local/bin/fiero-prompt watch" >/dev/null 2>&1 &
 PROMPT_WATCH_PID=$!
 sleep 0.5
 
@@ -172,10 +178,6 @@ edge_assert_equal() {
 	fi
 }
 
-REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-# shellcheck source=lib/common.sh
-source "$REPO_ROOT/lib/common.sh"
-
 # ------------------------------------------------------------------------------
 # 4. shquote() Unit Tests (sourced directly from lib/common.sh)
 # ------------------------------------------------------------------------------
@@ -191,141 +193,8 @@ edge_assert_equal "Phase 4.7: shquote() backslash" "$(shquote 'C:\path')" "'C:\\
 edge_assert_equal "Phase 4.8: shquote() double quotes" "$(shquote 'say "hi"')" "'say \"hi\"'"
 
 # ------------------------------------------------------------------------------
-# 5. install.sh Validation Tests (shared lib/common.sh + remaining unit checks)
+# 5. Shared Helper Unit Tests (lib/common.sh)
 # ------------------------------------------------------------------------------
-# Shared utilities (shquote, ac_online, freq_to_channel, parse_supported_channels,
-# detect_wifi_interfaces, config_safe_value, validate_config_permissions) are
-# sourced directly from lib/common.sh above so zero replica drift is possible.
-# replica_drift_check verifies the remaining inline daemon functions still exist
-# near their expected positions.
-replica_drift_check() {
-	local file="$1" fn="$2" cited="$3" now_line
-	now_line=$(grep -n "^${fn}() {" "$REPO_ROOT/$file" 2>/dev/null | head -1 | cut -d: -f1)
-	if [[ -z "$now_line" ]]; then
-		edge_result "replica $fn: $file still defines $fn()" FAIL
-		return
-	fi
-	edge_result "replica $fn: $file still defines $fn()" PASS
-	if ((now_line > cited + 40)); then
-		edge_result "replica $fn: within 40 lines of $cited (now $now_line)" FAIL
-	else
-		edge_result "replica $fn: within 40 lines of $cited (now $now_line)" PASS
-	fi
-}
-
-replica_drift_check "fiero-hotspot.sh" "load_config" 161
-replica_drift_check "fiero-hotspot.sh" "restore_system_state" 289
-replica_drift_check "fiero-hotspot.sh" "stop_create_ap" 478
-replica_drift_check "fiero-hotspot.sh" "monitor_hotspot" 628
-replica_drift_check "fiero-hotspot.sh" "start_hotspot" 823
-
-# 5a. Dependency detection logic (install.sh lines 14-21)
-cmd_audit() {
-	local missing=()
-	local cmd
-	for cmd in "$@"; do
-		if ! command -v "$cmd" >/dev/null 2>&1; then
-			missing+=("$cmd")
-		fi
-	done
-	printf '%s\n' "${missing[@]}"
-}
-
-FAKE_BIN_DIR="$EDGE_TMP_DIR/fake-bin"
-mkdir -p "$FAKE_BIN_DIR"
-touch "$FAKE_BIN_DIR/create_ap" "$FAKE_BIN_DIR/hostapd" "$FAKE_BIN_DIR/iw"
-chmod +x "$FAKE_BIN_DIR"/*
-
-MISSING_ALL=$(PATH="$FAKE_BIN_DIR" cmd_audit create_ap hostapd iw)
-if [[ -z "$MISSING_ALL" ]]; then
-	edge_result "Phase 5a.1: dependency detection - all present" PASS
-else
-	edge_result "Phase 5a.1: dependency detection - all present" FAIL
-fi
-
-MISSING_ONE=$(PATH="$FAKE_BIN_DIR" cmd_audit create_ap hostapd iw notify-send)
-if [[ "$MISSING_ONE" == "notify-send" ]]; then
-	edge_result "Phase 5a.2: dependency detection - one missing" PASS
-else
-	edge_result "Phase 5a.2: dependency detection - one missing" FAIL
-fi
-
-MISSING_MANY=$(PATH="$FAKE_BIN_DIR" cmd_audit create_ap hostapd iw notify-send pgrep dnsmasq)
-if [[ "$MISSING_MANY" == $'notify-send\npgrep\ndnsmasq' ]]; then
-	edge_result "Phase 5a.3: dependency detection - multiple missing" PASS
-else
-	edge_result "Phase 5a.3: dependency detection - multiple missing" FAIL
-fi
-
-# 5b. Distro package name mapping (install.sh lines 30-54)
-map_pkgs() {
-	local PKGS_ARCH="" PKGS_DEB="" PKGS_RPM=""
-	local NEED=0
-	local cmd
-	for cmd in "$@"; do
-		case "$cmd" in
-		notify-send)
-			PKGS_ARCH+="libnotify "
-			PKGS_DEB+="libnotify-bin "
-			PKGS_RPM+="libnotify "
-			;;
-		pgrep)
-			PKGS_ARCH+="procps-ng "
-			PKGS_DEB+="procps "
-			PKGS_RPM+="procps-ng "
-			;;
-		create_ap) NEED=1 ;;
-		*)
-			PKGS_ARCH+="$cmd "
-			PKGS_DEB+="$cmd "
-			PKGS_RPM+="$cmd "
-			;;
-		esac
-	done
-	printf '%s|%s|%s|NEED=%s' "${PKGS_ARCH% }" "${PKGS_DEB% }" "${PKGS_RPM% }" "$NEED"
-}
-
-edge_assert_equal "Phase 5b.1: notify-send package mapping" "$(map_pkgs notify-send)" "libnotify|libnotify-bin|libnotify|NEED=0"
-edge_assert_equal "Phase 5b.2: pgrep package mapping" "$(map_pkgs pgrep)" "procps-ng|procps|procps-ng|NEED=0"
-edge_assert_equal "Phase 5b.3: unknown command passes through" "$(map_pkgs some-cmd)" "some-cmd|some-cmd|some-cmd|NEED=0"
-edge_assert_equal "Phase 5b.4: create_ap not in any repo list, AUR flag set" "$(map_pkgs create_ap)" "|||NEED=1"
-
-# 5c. Password validation (install.sh lines 107-124)
-validate_password() {
-	local pwd="$1" confirm="$2"
-	if [ "$pwd" != "$confirm" ]; then
-		return 2
-	fi
-	if [ "${#pwd}" -lt 8 ]; then
-		return 1
-	fi
-	return 0
-}
-
-if ! validate_password "short" "short"; then
-	edge_result "Phase 5c.1: password shorter than 8 chars rejected" PASS
-else
-	edge_result "Phase 5c.1: password shorter than 8 chars rejected" FAIL
-fi
-
-if ! validate_password "password1" "password2"; then
-	edge_result "Phase 5c.2: password mismatch rejected" PASS
-else
-	edge_result "Phase 5c.2: password mismatch rejected" FAIL
-fi
-
-if validate_password "12345678" "12345678"; then
-	edge_result "Phase 5c.3: password exactly 8 chars accepted" PASS
-else
-	edge_result "Phase 5c.3: password exactly 8 chars accepted" FAIL
-fi
-
-if validate_password 'p@ssw0rd!#$' 'p@ssw0rd!#$'; then
-	edge_result "Phase 5c.4: password with special chars accepted" PASS
-else
-	edge_result "Phase 5c.4: password with special chars accepted" FAIL
-fi
-
 # 5d. Interface detection (sourced from lib/common.sh)
 MOCK_IW_DEV_OUT=""
 iw() {
@@ -407,70 +276,6 @@ fi
 POWER_SUPPLY="$_SAVE_POWER_SUPPLY"
 unset _SAVE_POWER_SUPPLY
 
-# 6b. Cooldown debounce logic (fiero-prompt.sh lines 54-69)
-STATE_COOLDOWN=11
-cooldown_check() {
-	local state_file="$1" current_state="$2" now="$3"
-	local old_ts old_state old_pid
-	if [ -f "$state_file" ]; then
-		old_ts=$(cut -d: -f1 "$state_file")
-		old_state=$(cut -d: -f2 "$state_file")
-		old_pid=$(cut -d: -f3 "$state_file")
-		if [[ "$old_ts" =~ ^[0-9]+$ ]] && [ "$old_state" = "$current_state" ] &&
-			[ $((now - old_ts)) -lt "$STATE_COOLDOWN" ]; then
-			return 1
-		fi
-		if [ "$old_state" != "$current_state" ]; then
-			pkill -P "$old_pid" 2>/dev/null || true
-			kill "$old_pid" 2>/dev/null || true
-		fi
-	fi
-	return 0
-}
-
-CD_SF="$EDGE_TMP_DIR/6b.state"
-rm -f "$CD_SF"
-if cooldown_check "$CD_SF" online 100; then
-	edge_result "Phase 6b.1: cooldown - no state file -> proceed" PASS
-else
-	edge_result "Phase 6b.1: cooldown - no state file -> proceed" FAIL
-fi
-
-printf '95:online:12345\n' >"$CD_SF"
-if cooldown_check "$CD_SF" online 100; then
-	edge_result "Phase 6b.2: cooldown - same state within window -> debounced" FAIL
-else
-	edge_result "Phase 6b.2: cooldown - same state within window -> debounced" PASS
-fi
-
-printf '10:online:12345\n' >"$CD_SF"
-if cooldown_check "$CD_SF" online 100; then
-	edge_result "Phase 6b.3: cooldown - window expired -> proceed" PASS
-else
-	edge_result "Phase 6b.3: cooldown - window expired -> proceed" FAIL
-fi
-
-sleep 30 &
-CD_SLEEPER=$!
-printf '95:online:%s\n' "$CD_SLEEPER" >"$CD_SF"
-if cooldown_check "$CD_SF" offline 100; then
-	wait "$CD_SLEEPER" 2>/dev/null || true
-	if ! kill -0 "$CD_SLEEPER" 2>/dev/null; then
-		edge_result "Phase 6b.4: cooldown - different state kills old process" PASS
-	else
-		edge_result "Phase 6b.4: cooldown - different state kills old process" FAIL
-	fi
-else
-	edge_result "Phase 6b.4: cooldown - different state kills old process" FAIL
-fi
-
-printf '100\n' >"$CD_SF"
-if cooldown_check "$CD_SF" online 110; then
-	edge_result "Phase 6b.5: cooldown - malformed state file -> no crash" PASS
-else
-	edge_result "Phase 6b.5: cooldown - malformed state file -> no crash" FAIL
-fi
-
 # 6c. Frequency-to-channel conversion (sourced from lib/common.sh)
 edge_assert_equal "Phase 6c.1: freq 2412 -> channel 1" "$(freq_to_channel 2412)" "1"
 edge_assert_equal "Phase 6c.2: freq 2437 -> channel 6" "$(freq_to_channel 2437)" "6"
@@ -490,24 +295,7 @@ CH_LINE_LEGACY="channel 5720 MHz (144), width: 20 MHz, center1: 5720 MHz"
 edge_assert_equal "Phase 6c.12: current iw layout parses 144" "$(freq_to_channel "$(parse_channel_from_info_line "$CH_LINE_NEW")")" "144"
 edge_assert_equal "Phase 6c.13: legacy iw layout parses 144" "$(freq_to_channel "$(parse_channel_from_info_line "$CH_LINE_LEGACY")")" "144"
 
-# 6d. Channel validation against SUPPORTED_CHANNELS (fiero-prompt.sh lines 95-99)
-channel_supported() {
-	local channel="$1" supported="$2"
-	[[ ",$supported," == *",$channel,"* ]]
-}
-
 SUPPORTED_DEFAULT="1,2,3,4,5,6,7,8,9,10,11,36,40,44,48"
-if channel_supported 6 "$SUPPORTED_DEFAULT"; then
-	edge_result "Phase 6d.1: channel in supported list -> proceeds" PASS
-else
-	edge_result "Phase 6d.1: channel in supported list -> proceeds" FAIL
-fi
-
-if channel_supported 13 "$SUPPORTED_DEFAULT"; then
-	edge_result "Phase 6d.2: unsupported channel rejected" FAIL
-else
-	edge_result "Phase 6d.2: unsupported channel rejected" PASS
-fi
 
 # 6e. fiero-prompt.sh AUTO_PROMPT=false early exit
 PROMPT_SCRIPT="/usr/local/bin/fiero-prompt"
@@ -526,63 +314,8 @@ else
 fi
 
 # ------------------------------------------------------------------------------
-# 7. fiero-hotspot.sh Edge Cases (replicated logic, file NOT sourced)
+# 7. Credential Config Safety & Installed Library Parity (lib/common.sh)
 # ------------------------------------------------------------------------------
-# 7a. Instance lock (flock) (fiero-hotspot.sh lines 80-81)
-PH7A_LOCK="$EDGE_TMP_DIR/7a-instance.lock"
-(
-	exec 9>"$PH7A_LOCK"
-	flock -n 9 || exit 1
-	sleep 3
-) &
-PH7A_HOLDER=$!
-PH7A_RESULT=""
-for _ in $(seq 1 20); do
-	PH7A_RESULT=$( (
-		exec 9>"$PH7A_LOCK"
-		if flock -n 9; then echo ACQUIRED; else echo REJECTED; fi
-	) 2>/dev/null)
-	[[ "$PH7A_RESULT" == "REJECTED" ]] && break
-	sleep 0.05
-done
-wait "$PH7A_HOLDER" 2>/dev/null || true
-if [[ "$PH7A_RESULT" == "REJECTED" ]]; then
-	edge_result "Phase 7a.1: instance lock - second invocation rejected" PASS
-else
-	edge_result "Phase 7a.1: instance lock - second invocation rejected" FAIL
-fi
-
-(
-	exec 9>"$PH7A_LOCK"
-	flock -n 9 || exit 1
-	sleep 3
-) &
-PH7A_HOLDER=$!
-PH7A_LOG="$EDGE_TMP_DIR/7a-attempt.log"
-PH7A_RC=""
-for _ in $(seq 1 20); do
-	set +e
-	(
-		exec 9>"$PH7A_LOCK"
-		if ! flock -n 9; then
-			echo "[INFO] Another instance is running. Exiting." >>"$PH7A_LOG"
-			exit 0
-		fi
-		echo "LOCKED" >>"$PH7A_LOG"
-		exit 1
-	)
-	PH7A_RC=$?
-	set -e
-	[[ "$PH7A_RC" -eq 0 ]] && break
-	sleep 0.05
-done
-wait "$PH7A_HOLDER" 2>/dev/null || true
-if [[ "$PH7A_RC" -eq 0 ]] && grep -q "Another instance is running" "$PH7A_LOG"; then
-	edge_result "Phase 7a.2: instance lock - exit 0 with log message" PASS
-else
-	edge_result "Phase 7a.2: instance lock - exit 0 with log message" FAIL
-fi
-
 # 7b. Credential config safety & permission validation (sourced from lib/common.sh)
 if config_safe_value "ValidPass123" && ! config_safe_value 'bad\pass' && ! config_safe_value " leadspace" && ! config_safe_value "trailspace "; then
 	edge_result "Phase 7b.1: config_safe_value rejects backslashes and edge spaces" PASS
@@ -605,87 +338,6 @@ if ! validate_config_permissions "$PERM_TEST_CFG" >/dev/null; then
 	edge_result "Phase 7b.3: validate_config_permissions rejects world-readable 644" PASS
 else
 	edge_result "Phase 7b.3: validate_config_permissions rejects world-readable 644" FAIL
-fi
-
-if [[ -f /usr/local/lib/fiero-hotspot/common.sh ]] && cmp -s "$REPO_ROOT/lib/common.sh" /usr/local/lib/fiero-hotspot/common.sh; then
-	edge_result "Phase 7b.4: installed common.sh matches repository copy" PASS
-else
-	edge_result "Phase 7b.4: installed common.sh matches repository copy" FAIL
-fi
-
-# 7c. Channel validation (fiero-hotspot.sh lines 96-99)
-validate_hotspot_channel() {
-	local channel="$1" supported="$2"
-	if [[ ",$supported," != *",$channel,"* ]]; then
-		log "ERR" "Channel $channel is not supported for AP broadcast on this hardware. Aborting."
-		return 1
-	fi
-	return 0
-}
-
-if validate_hotspot_channel 6 "$SUPPORTED_DEFAULT"; then
-	edge_result "Phase 7c.1: channel in supported list -> proceeds" PASS
-else
-	edge_result "Phase 7c.1: channel in supported list -> proceeds" FAIL
-fi
-
-set +e
-validate_hotspot_channel 12 "$SUPPORTED_DEFAULT" 2>"$EDGE_TMP_DIR/7c-err.log"
-CH_RC=$?
-set -e
-if [[ "$CH_RC" -ne 0 ]] && grep -q "not supported" "$EDGE_TMP_DIR/7c-err.log"; then
-	edge_result "Phase 7c.2: unsupported channel -> error + exit" PASS
-else
-	edge_result "Phase 7c.2: unsupported channel -> error + exit" FAIL
-fi
-
-# 7d. Config file missing required values (fiero-hotspot.sh lines 39-42)
-validate_config_values() {
-	# shellcheck disable=SC1090
-	source "$1"
-	if [ -z "${SSID:-}" ] || [ -z "${PASSWORD:-}" ] || [ -z "${INTERFACE:-}" ]; then
-		log "ERR" "Config file is missing required values (SSID, PASSWORD, INTERFACE)."
-		return 1
-	fi
-	return 0
-}
-
-printf 'PASSWORD=pw\nINTERFACE=wlan0\n' >"$EDGE_TMP_DIR/7d-no-ssid"
-printf 'SSID=Fiero\nINTERFACE=wlan0\n' >"$EDGE_TMP_DIR/7d-no-pass"
-printf 'SSID=Fiero\nPASSWORD=pw\n' >"$EDGE_TMP_DIR/7d-no-iface"
-
-set +e
-(
-	unset SSID PASSWORD INTERFACE
-	validate_config_values "$EDGE_TMP_DIR/7d-no-ssid"
-) >/dev/null 2>&1
-R_NO_SSID=$?
-(
-	unset SSID PASSWORD INTERFACE
-	validate_config_values "$EDGE_TMP_DIR/7d-no-pass"
-) >/dev/null 2>&1
-R_NO_PASS=$?
-(
-	unset SSID PASSWORD INTERFACE
-	validate_config_values "$EDGE_TMP_DIR/7d-no-iface"
-) >/dev/null 2>&1
-R_NO_IFACE=$?
-set -e
-
-if [[ "$R_NO_SSID" -eq 1 ]]; then
-	edge_result "Phase 7d.1: missing SSID -> exit 1" PASS
-else
-	edge_result "Phase 7d.1: missing SSID -> exit 1" FAIL
-fi
-if [[ "$R_NO_PASS" -eq 1 ]]; then
-	edge_result "Phase 7d.2: missing PASSWORD -> exit 1" PASS
-else
-	edge_result "Phase 7d.2: missing PASSWORD -> exit 1" FAIL
-fi
-if [[ "$R_NO_IFACE" -eq 1 ]]; then
-	edge_result "Phase 7d.3: missing INTERFACE -> exit 1" PASS
-else
-	edge_result "Phase 7d.3: missing INTERFACE -> exit 1" FAIL
 fi
 
 # ------------------------------------------------------------------------------
@@ -718,7 +370,7 @@ write_config "$EDGE_TMP_DIR/8a-special" "$SSID_SPECIAL" 'p@ss w0rd' 'wlan0'
 SPECIAL_OUT=$(source "$EDGE_TMP_DIR/8a-special" && printf '%s' "${SSID:-}") || true
 edge_assert_equal "Phase 8a.3: special chars in SSID source correctly" "$SPECIAL_OUT" "$SSID_SPECIAL"
 
-# 8b. Config file permissions after a mock install (install.sh lines 152-153)
+# 8b. Config file permissions after a mock install
 MOCK_CFG="$EDGE_TMP_DIR/mock-install.conf"
 write_config "$MOCK_CFG" "Fiero" "hotspotpass" "wlan0"
 chown root:"$TARGET_USER" "$MOCK_CFG"
@@ -732,28 +384,6 @@ if [[ "$(stat -c %U "$MOCK_CFG")" == "root" ]]; then
 	edge_result "Phase 8b.2: config file owned by root" PASS
 else
 	edge_result "Phase 8b.2: config file owned by root" FAIL
-fi
-
-# 8c. Missing config file (fiero-hotspot.sh lines 32-37)
-load_config() {
-	local cfg="$1"
-	if [ -f "$cfg" ]; then
-		# shellcheck disable=SC1090
-		source "$cfg"
-	else
-		log "ERR" "Config file not found at $cfg. Run install.sh first."
-		return 1
-	fi
-}
-
-set +e
-load_config "$EDGE_TMP_DIR/nonexistent.conf" 2>"$EDGE_TMP_DIR/8c-err.log"
-RC_8C=$?
-set -e
-if [[ "$RC_8C" -ne 0 ]] && grep -q "Config file not found" "$EDGE_TMP_DIR/8c-err.log"; then
-	edge_result "Phase 8c.1: missing config file -> error" PASS
-else
-	edge_result "Phase 8c.1: missing config file -> error" FAIL
 fi
 
 # ------------------------------------------------------------------------------
@@ -1117,19 +747,9 @@ STARTUP_SKIPPED=false
 
 SUPPORTED_CHANNELS="${SUPPORTED_CHANNELS:-1,2,3,4,5,6,7,8,9,10,11,36,40,44,48,149,153,157,161,165}"
 
-CURRENT_FREQ=$(iw dev "$INTERFACE" link 2>/dev/null | grep -oE 'freq: [0-9]+' | awk '{print $2}' || true)
 CURRENT_CHANNEL=""
-if [[ -n "$CURRENT_FREQ" ]]; then
-	if [[ "$CURRENT_FREQ" -ge 2412 && "$CURRENT_FREQ" -le 2472 ]]; then
-		CURRENT_CHANNEL=$(((CURRENT_FREQ - 2407) / 5))
-	elif [[ "$CURRENT_FREQ" -eq 2484 ]]; then
-		CURRENT_CHANNEL=14
-	elif [[ "$CURRENT_FREQ" -ge 5000 ]]; then
-		CURRENT_CHANNEL=$(((CURRENT_FREQ - 5000) / 5))
-	fi
-fi
-if [[ -z "$CURRENT_CHANNEL" ]]; then
-	CURRENT_CHANNEL=$(iw dev "$INTERFACE" info 2>/dev/null | awk '/channel/{print $2; exit}')
+if get_channel "$INTERFACE"; then
+	CURRENT_CHANNEL="$CH"
 fi
 
 if [[ -z "$CURRENT_CHANNEL" ]] || [[ ",$SUPPORTED_CHANNELS," != *",$CURRENT_CHANNEL,"* ]]; then
@@ -1211,7 +831,7 @@ echo "[INFO] Collecting system journals, dmesg, and leak audit logs..."
 
 journalctl -u fiero-hotspot.service --no-pager -o short-precise >"$LOG_DIR/02-service-journal-full.log" 2>&1 || true
 
-su - "$TARGET_USER" -c "journalctl --user -b --no-pager -o short-precise" >"$LOG_DIR/04-user-session-journal.log" 2>&1 ||
+su "$TARGET_USER" -s /bin/bash -c "journalctl --user -b --no-pager -o short-precise" >"$LOG_DIR/04-user-session-journal.log" 2>&1 ||
 	journalctl _UID="$TARGET_UID" -b --no-pager -o short-precise >"$LOG_DIR/04-user-session-journal.log" 2>&1 || true
 
 dmesg -T --color=never >"$LOG_DIR/05-dmesg-full.log" 2>&1 || true

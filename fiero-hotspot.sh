@@ -83,6 +83,7 @@ EVENTS_MAX_LINES="${EVENTS_MAX_LINES:-500}"
 [[ "$DRIFT_MAX_RETRIES" =~ ^[0-9]+$ ]] || DRIFT_MAX_RETRIES=5
 [[ "$DRIFT_WINDOW" =~ ^[0-9]+$ ]] || DRIFT_WINDOW=120
 [[ "$EVENTS_MAX_LINES" =~ ^[0-9]+$ ]] || EVENTS_MAX_LINES=500
+STEADY_POLL=2
 UPSTREAM_POLL=1
 UPSTREAM_RECHECK=1
 DEVICE_CONFIRM=5
@@ -160,7 +161,7 @@ set_state() {
 # for any user, even before create_ap is installed.
 load_config() {
     local cmd perm_info perm_rc
-    for cmd in iw pgrep pkill create_ap flock ip systemctl stat cut sed awk; do
+    for cmd in iw pgrep create_ap flock ip systemctl stat sed awk; do
         if ! command -v "$cmd" >/dev/null 2>&1; then
             log "ERR" "Required command not found: $cmd. Run install.sh first."
             exit 1
@@ -560,17 +561,29 @@ detect_channel() {
 # Waiting cannot bring an absent interface back, so it must not be treated
 # like a roam, and a single transient error must not be fatal either.
 LINK_STATE=""
+LINK_FREQ=""
 upstream_state() {
     local out rc
+    LINK_FREQ=""
     out=$(iw dev "$INTERFACE" link 2>/dev/null)
     rc=$?
     if [ "$rc" -ne 0 ]; then
         LINK_STATE="gone"
-    elif printf '%s' "$out" | grep -q "Connected to"; then
+    elif [[ "$out" == *"Connected to"* ]]; then
         LINK_STATE="up"
+        if [[ "$out" =~ freq:[[:space:]]*([0-9]+(\.[0-9]+)?) ]]; then
+            LINK_FREQ="${BASH_REMATCH[1]}"
+        fi
     else
         LINK_STATE="down"
     fi
+}
+
+resolve_link_channel() {
+    if [ -n "$LINK_FREQ" ] && _freq_to_channel "$LINK_FREQ"; then
+        return 0
+    fi
+    get_channel "$INTERFACE"
 }
 
 check_drift_limit() {
@@ -627,7 +640,7 @@ relaunch_on_channel() {
 # upstream is gone for good, stop when create_ap dies.
 monitor_hotspot() {
     local last_channel="$CHANNEL" down_since="" next_check=0 retries=0
-    local backoff="$UPSTREAM_BACKOFF" poll_int=2 now current_ch rc
+    local backoff="$UPSTREAM_BACKOFF" poll_int="$STEADY_POLL" now current_ch rc
     DRIFT_TIMES=()
 
     while true; do
@@ -653,9 +666,10 @@ monitor_hotspot() {
             retries=0
             next_check=0
             backoff="$UPSTREAM_BACKOFF"
+            poll_int="$STEADY_POLL"
 
             current_ch=""
-            if get_channel "$INTERFACE"; then current_ch="$CH"; fi
+            if resolve_link_channel; then current_ch="$CH"; fi
             if [ -n "$current_ch" ] && [ "$current_ch" != "$last_channel" ]; then
                 log "WARN" "Upstream channel changed ($last_channel -> $current_ch). Re-evaluating AP..."
                 if [[ ",$SUPPORTED_CHANNELS," != *",$current_ch,"* ]]; then
@@ -736,7 +750,8 @@ monitor_hotspot() {
                                     log "ERR" "Interface $INTERFACE is unusable (iw exits non-zero). Was it renamed or removed? Shutting down hotspot."
                                     return "$EXIT_UPSTREAM"
                                 fi
-                            elif [ "$LINK_STATE" = "up" ] && detect_channel; then
+                            elif [ "$LINK_STATE" = "up" ] && resolve_link_channel; then
+                                CHANNEL="$CH"
                                 reconnected=1
                                 break
                             fi
@@ -768,7 +783,7 @@ monitor_hotspot() {
                         retries=0
                         next_check=0
                         backoff="$UPSTREAM_BACKOFF"
-                        poll_int="$UPSTREAM_POLL"
+                        poll_int="$STEADY_POLL"
                         sleep "$poll_int"
                         continue
                     fi
@@ -1223,7 +1238,7 @@ doctor_hotspot() {
     doc_warn() { warn_cnt=$((warn_cnt + 1)); printf "  [WARN] %s\n" "$1"; }
     doc_fail() { fail_cnt=$((fail_cnt + 1)); printf "  [FAIL] %s\n" "$1"; }
 
-    for cmd in iw pgrep pkill create_ap hostapd dnsmasq iptables flock ip systemctl stat cut sed awk notify-send; do
+    for cmd in iw pgrep create_ap hostapd dnsmasq iptables flock ip systemctl stat sed awk notify-send; do
         command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
     done
     if [ "${#missing[@]}" -eq 0 ]; then

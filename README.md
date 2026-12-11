@@ -95,7 +95,7 @@ udev event (AC online/offline)
                           ├─> flock -n /run/fiero-hotspot.lock
                           ├─> create_ap --config /run/fiero-hotspot/create_ap.conf
                           └─> set_state → /run/fiero-hotspot/state + events
-                                └─> fiero-prompt watch (tail -n0 -F, inotify)
+                                └─> fiero-prompt watch (tail -n0 -F inotify; 30s bus/lock check)
                                       └─> notify-send (as the logged-in user)
 ```
 
@@ -129,7 +129,7 @@ for up to **6 seconds** (`UPSTREAM_SCAN_WAIT=6`, **~17 seconds** worst-case). If
 NetworkManager re-associates on a supported channel, Fiero automatically
 relaunches `create_ap` on the new channel; otherwise it writes `DISCONNECTED`,
 exits `75`, and does **not** auto-restart (`RestartPreventExitStatus=75`),
-leaving the Wi-Fi card unlocked. Poll cadence is 1s throughout. If the Wi-Fi
+leaving the Wi-Fi card unlocked. Poll cadence is `2s` while steady (`STEADY_POLL=2`), dropping to `1s` (`UPSTREAM_POLL=1`) during upstream loss and scan probes and resetting to `2s` on recovery. If the Wi-Fi
 **device itself** disappears from `nl80211`, that is a hardware failure rather
 than a roam and gets a single 5 second re-confirm before the same
 `DISCONNECTED` / exit `75` verdict — no backoff ladder.
@@ -148,7 +148,7 @@ in [SECURITY.md](SECURITY.md).
 
 ### IPC & Prompts
 
-The root daemon never touches the desktop. Every state transition is written by `set_state` as an atomic snapshot to `/run/fiero-hotspot/state` (`STATE`/`MSG`/`CHANNEL`/`TIMESTAMP` assignments) and appended as a pipe-delimited record (`STATE|MSG|CHANNEL|TS`) to `/run/fiero-hotspot/events` (both mode `0644`). The unprivileged `fiero-prompt watch` daemon tails the event file with `tail -n0 -F` (kernel inotify; zero CPU wakeups while idle) and raises `notify-send` notifications, with urgency mapped from the state (`ERROR`/`DISCONNECTED`/`CHANNEL_UNSUPPORTED` → critical, `STARTING`/`CHANNEL_DRIFT` → low). Interactive prompts (Start/Ignore/Keep Running) remain D-Bus-based: `fiero-prompt.sh` sets `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus` and invokes `notify-send`. A timestamp-based cooldown file (`/run/user/<uid>/fiero-prompt.state`) debounces rapid udev event clusters (11-second window). A `flock` on `/run/user/<uid>/fiero-prompt.lock` serialises that debounce step (it is not held while the notification is on screen). If the charger state flips while a prompt is still open, the stale prompt is cancelled.
+The root daemon never touches the desktop. Every state transition is written by `set_state` as an atomic snapshot to `/run/fiero-hotspot/state` (`STATE`/`MSG`/`CHANNEL`/`TIMESTAMP` assignments) and appended as a pipe-delimited record (`STATE|MSG|CHANNEL|TS`) to `/run/fiero-hotspot/events` (both mode `0644`). The unprivileged `fiero-prompt watch` daemon tails the event file with `tail -n0 -F` (kernel inotify for event reads, plus a `30s` `read -t` liveness check on the user bus and lock) and raises `notify-send` notifications, with urgency mapped from the state (`ERROR`/`DISCONNECTED`/`CHANNEL_UNSUPPORTED` → critical, `STARTING`/`CHANNEL_DRIFT` → low). Interactive prompts (Start/Ignore/Keep Running) remain D-Bus-based: `fiero-prompt.sh` sets `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$EUID/bus` and invokes `notify-send`. A timestamp-based cooldown file (`/run/user/<uid>/fiero-prompt.state`) debounces rapid udev event clusters (11-second window). A `flock` on `/run/user/<uid>/fiero-prompt.lock` serialises that debounce step (it is not held while the notification is on screen). If the charger state flips while a prompt is still open, the stale prompt is cancelled.
 
 Both timeouts are configurable and asked at install time. If nobody answers the "Start?" prompt, the hotspot is started (`AUTO_START_ON_TIMEOUT='true'`, the default); set it to `'false'` in the config to require a clear "yes" instead. If nobody answers the "Stop?" prompt after unplugging, the hotspot is stopped (`AUTO_STOP_ON_TIMEOUT='true'`, the default — the safe choice on battery); set it to `'false'` to leave it running. In both cases the power state is re-checked immediately before acting, so a charger flip during the prompt wins over the fallback.
 
@@ -363,7 +363,7 @@ The AP channel is inherited from the upstream connection's current channel and c
 
 ### Upstream Channel Drift Recovery
 
-When the upstream Wi-Fi connection changes channel (e.g., due to roaming or AP steering), the daemon detects the drift via `iw dev $INTERFACE info` polling - 1 second while the link is healthy, since the 2 second cadence applies only during upstream-loss backoff. Recovery tears the AP down first (up to 15 seconds for a clean `create_ap` exit while preserving the pre-daemon baseline snapshot) and then allows 8 seconds for the relaunch, so a **worst-case switch can take ~23 seconds**. The upstream channel is re-read *after* teardown, because the link may have moved again while the AP was shutting down. Drift restarts are rate-limited (`DRIFT_MAX_RETRIES=5` within `DRIFT_WINDOW=120` seconds by default) so an oscillating upstream cannot loop restarts indefinitely.
+When the upstream Wi-Fi connection changes channel (e.g., due to roaming or AP steering), the daemon detects the drift via `iw dev $INTERFACE link` polling (with `iw dev $INTERFACE info` fallback) — `2` seconds while the link is healthy (`STEADY_POLL=2`), dropping to `1` second (`UPSTREAM_POLL=1`) during upstream-loss backoff and scan probes and resetting to `2` seconds on recovery. Recovery tears the AP down first (up to 15 seconds for a clean `create_ap` exit while preserving the pre-daemon baseline snapshot) and then allows 8 seconds for the relaunch, so a **worst-case switch can take ~23 seconds**. The upstream channel is re-read *after* teardown, because the link may have moved again while the AP was shutting down. Drift restarts are rate-limited (`DRIFT_MAX_RETRIES=5` within `DRIFT_WINDOW=120` seconds by default) so an oscillating upstream cannot loop restarts indefinitely.
 
 This recovery is **best-effort and structurally verified**: single-channel-lock hardware (`#channels <= 1`) cannot retune across bands (e.g., 5 GHz → 2.4 GHz). If the new channel falls outside `SUPPORTED_CHANNELS`, the daemon logs the event, notifies the user, and terminates safely rather than attempting an impossible retune.
 

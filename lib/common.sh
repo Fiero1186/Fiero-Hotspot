@@ -40,42 +40,68 @@ valid_unix_username() {
     [[ "${1:-}" =~ ^[a-z_][a-z0-9_-]*\$?$ ]] && id -u "$1" >/dev/null 2>&1
 }
 
-freq_to_channel() {
-    local f="${1:-}" ch=""
-    f="${f%.*}"
-    if [ "$f" = "2484" ]; then
-        ch=14
-    elif [ "$f" -ge 2412 ] 2>/dev/null && [ "$f" -le 2472 ] 2>/dev/null; then
-        ch=$(((f - 2407) / 5))
-    elif [ "$f" -ge 5035 ] 2>/dev/null && [ "$f" -lt 5950 ] 2>/dev/null; then
-        ch=$(((f - 5000) / 5))
-    elif [ "$f" -ge 5955 ] 2>/dev/null && [ "$f" -le 7115 ] 2>/dev/null; then
-        ch=$(((f - 5950) / 5))
+_freq_to_channel() {
+    local f="${1:-}"
+    CH=""
+    [[ "$f" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 1
+    f=$((10#${f%.*}))
+    if [ "$f" -eq 2484 ]; then
+        CH=14
+    elif [ "$f" -ge 2412 ] && [ "$f" -le 2472 ]; then
+        CH=$(((f - 2407) / 5))
+    elif [ "$f" -ge 5035 ] && [ "$f" -lt 5950 ]; then
+        CH=$(((f - 5000) / 5))
+    elif [ "$f" -ge 5955 ] && [ "$f" -le 7115 ]; then
+        CH=$(((f - 5950) / 5))
     fi
-    printf '%s' "$ch"
+    [ -n "$CH" ]
+}
+
+freq_to_channel() {
+    local CH=""
+    _freq_to_channel "${1:-}" || true
+    printf '%s' "$CH"
+}
+
+_parse_channel_from_info_line() {
+    local line="${1:-}"
+    local -a tokens=()
+    local i v next
+    FREQ=""
+    IFS=$' \t\n' read -ra tokens <<<"$line"
+    for ((i = 0; i + 1 < ${#tokens[@]}; i++)); do
+        v="${tokens[i]//[()]/}"
+        next="${tokens[i + 1]}"
+        if [[ "$v" =~ ^[0-9]{4,5}(\.[0-9]+)?$ ]] && [[ "$next" == *MHz* ]]; then
+            FREQ="$v"
+            return 0
+        fi
+    done
+    return 1
 }
 
 parse_channel_from_info_line() {
-    printf '%s\n' "${1:-}" | awk '{
-        for (i = 1; i < NF; i++) {
-            v = $i
-            gsub(/[()]/, "", v)
-            if (v ~ /^[0-9]{4,5}(\.[0-9]+)?$/ && $(i + 1) ~ /MHz/) {
-                print v
-                exit
-            }
-        }
-    }'
+    local FREQ=""
+    if _parse_channel_from_info_line "${1:-}"; then
+        printf '%s\n' "$FREQ"
+    fi
 }
 
 get_channel() {
-    local line
-    line=$(iw dev "${1:-}" info 2>/dev/null | grep -m1 'channel ' || true)
-    [ -n "$line" ] || return 1
-    FREQ=$(parse_channel_from_info_line "$line")
-    [ -n "$FREQ" ] || return 1
-    CH=$(freq_to_channel "$FREQ")
-    [ -n "$CH" ]
+    local info line found=""
+    FREQ=""
+    CH=""
+    info=$(iw dev "${1:-}" info 2>/dev/null) || true
+    [ -n "$info" ] || return 1
+    while IFS= read -r line; do
+        if [[ "$line" == *"channel "* ]]; then
+            found="$line"
+            break
+        fi
+    done <<<"$info"
+    [ -n "$found" ] || return 1
+    _parse_channel_from_info_line "$found" || return 1
+    _freq_to_channel "$FREQ"
 }
 
 detect_wifi_interfaces() {
@@ -137,10 +163,13 @@ ac_online() {
 # Returns 0 when root-owned with mode 640 or 600; 1 on unsafe perms/owner
 # (printing "perms|owner"); 2 when missing.
 validate_config_permissions() {
-    local cfg="$1" conf_owner conf_perms
+    local cfg="$1" stat_out conf_perms="" conf_owner=""
     [ -f "$cfg" ] || return 2
-    conf_owner=$(stat -c '%U' "$cfg" 2>/dev/null || true)
-    conf_perms=$(stat -c '%a' "$cfg" 2>/dev/null || true)
+    stat_out=$(stat -c '%a|%U' "$cfg" 2>/dev/null || true)
+    if [ -n "$stat_out" ]; then
+        conf_perms="${stat_out%%|*}"
+        conf_owner="${stat_out#*|}"
+    fi
     if [ "$conf_owner" != "root" ] || { [ "$conf_perms" != "640" ] && [ "$conf_perms" != "600" ]; }; then
         printf '%s|%s\n' "${conf_perms:-unknown}" "${conf_owner:-unknown}"
         return 1
