@@ -20,7 +20,7 @@ shopt -s nullglob
 PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export PATH
 
-VERSION="2.4.1"
+VERSION="2.4.2"
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 if [ -f "$SCRIPT_DIR/lib/common.sh" ]; then

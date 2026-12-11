@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.4.2] - 2026-12-11
 
 ### Changed
 - **Hot-path channel parsing (`lib/common.sh`, `fiero-hotspot.sh`, `fiero-prompt.sh`)**: Added pure-Bash `_freq_to_channel` and `_parse_channel_from_info_line` helpers, rewrote `get_channel` to scan `iw dev ... info` in Bash without `grep`/`awk`/subshells, and parsed `Connected to` + `freq:` directly from `iw dev ... link` output with `get_channel` fallback.
