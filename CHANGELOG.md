@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.4.3] - 2026-12-11
+
+### Changed
+- **Startup & teardown polling (`fiero-hotspot.sh`, `ARCHITECTURE.md`)**: Dropped upfront `sleep 0.5` in `wait_for_ap`, reused cached `$CONFDIR_FILE` with `find_confdir` fallback, cached `escape_regex "$confdir"`, switched to `0.2s` ticks (`AP_START_TIMEOUT * 5`), polled `stop_create_ap` at `0.1s` for `1s` then `0.5s`, skipped trailing sleeps on final loop iterations, and replaced `$(cat ...)` / `head -n1` reads with `IFS= read -r`.
+- **Channel discovery (`lib/common.sh`)**: Collapsed `parse_supported_channels` into a single `mawk`-compatible `awk` pass (`tolower($0)`) and added `/sys/class/net/$iface/phy80211/name` fast path to `refresh_supported_channels` with `iw dev ... info` fallback.
+- **Configurable test timeouts & CI/Bats speedups (`fiero-hotspot.sh`, `fiero-hotspot.conf.example`, `.github/workflows/ci.yml`, `tests/docker/*`)**: Added validated (`>= 1`) env overrides for `DEVICE_CONFIRM` and `AP_STOP_TIMEOUT` wired into slow `daemon.bats` forced-teardown and link-fail tests, replaced unconditional `reset_state()` / `start_watcher()` / cancel-test sleeps with polling, gated `daemon.bats` `teardown` `stop_daemon`, dropped `ca-certificates` from `Dockerfile`, deduplicated `systemd-analyze`, and added Buildx GHA layer caching with parallel `static`/`daemon`/`prompt`/`install` container runs.
+
 ## [2.4.2] - 2026-12-11
 
 ### Changed

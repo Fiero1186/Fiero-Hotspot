@@ -24,6 +24,41 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build test container image
+        uses: docker/build-push-action@v6
+        with:
+          context: tests/docker
+          load: true
+          tags: fiero-hotspot-test:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
       # Same container and entry point as `tests/docker/run.sh` on a laptop.
-      - name: Run test suite
-        run: tests/docker/run.sh
+      - name: Run static checks and Bats suites in parallel
+        run: |
+          log_dir=$(mktemp -d)
+          suites=(static daemon prompt install)
+          pids=()
+          for s in "${suites[@]}"; do
+            FIERO_SKIP_BUILD=1 tests/docker/run.sh "$s" >"$log_dir/$s.log" 2>&1 &
+            pids+=("$!")
+          done
+          overall_rc=0
+          for i in "${!suites[@]}"; do
+            s="${suites[$i]}"
+            pid="${pids[$i]}"
+            suite_rc=0
+            wait "$pid" || suite_rc=$?
+            echo "========================================"
+            echo "Suite: $s (exit $suite_rc)"
+            echo "========================================"
+            cat "$log_dir/$s.log"
+            if [ "$suite_rc" -ne 0 ]; then
+              overall_rc=1
+            fi
+          done
+          rm -rf "$log_dir"
+          exit "$overall_rc"

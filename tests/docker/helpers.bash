@@ -41,6 +41,11 @@ install_mocks() {
     install -m 755 "$REPO/tests/docker/mocks/notify-send" /usr/bin/notify-send
 }
 
+_doubles_running() {
+    pgrep -f '^(/bin/bash /usr/local/bin/create_ap|create_ap |hostapd /tmp/)' >/dev/null 2>&1 ||
+        pgrep -f 'fiero-prompt watch' >/dev/null 2>&1
+}
+
 # Match only the test doubles. A broad `pkill -f hostapd` would also kill
 # bats itself: bats-exec-test's command line contains the test's name.
 kill_doubles() {
@@ -49,8 +54,14 @@ kill_doubles() {
 }
 
 reset_state() {
-    kill_doubles
-    sleep 0.3
+    if _doubles_running; then
+        kill_doubles
+        local i
+        for ((i = 0; i < 6; i++)); do
+            _doubles_running || break
+            sleep 0.05
+        done
+    fi
     rm -rf "$M" /tmp/create_ap.* /run/fiero-hotspot /run/fiero-hotspot.lock /run/fiero-hotspot.ctrl.lock
     mkdir -p "$M"
 }
@@ -94,9 +105,9 @@ stop_daemon() {
 # wait_for_log <text> <file> <seconds>
 wait_for_log() {
     local i
-    for ((i = 0; i < $3 * 4; i++)); do
+    for ((i = 0; i < $3 * 10; i++)); do
         grep -q -- "$1" "$2" 2>/dev/null && return 0
-        sleep 0.25
+        sleep 0.1
     done
     echo "timed out waiting for '$1' in $2:" >&2
     cat "$2" >&2 2>/dev/null

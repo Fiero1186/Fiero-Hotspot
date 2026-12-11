@@ -52,8 +52,19 @@ start_watcher() {
     rm -f /run/user/0/fiero-prompt.watch.lock
     : >"$M/notify"
     "$PROMPT" watch >"$M/watch.log" 2>&1 3>&- &
-    echo $! >"$M/watch.pid"
-    sleep 0.6
+    local wpid=$! i
+    echo "$wpid" >"$M/watch.pid"
+    for ((i = 0; i < 40; i++)); do
+        if [ -e /run/user/0/fiero-prompt.watch.lock ] &&
+            ! flock -n /run/user/0/fiero-prompt.watch.lock true 2>/dev/null &&
+            pgrep -P "$wpid" -f "tail -n0 -F /run/fiero-hotspot/events" >/dev/null 2>&1; then
+            sleep 0.05
+            return 0
+        fi
+        sleep 0.05
+    done
+    echo "watcher failed to become ready within 2s" >&2
+    return 1
 }
 
 stop_watcher() {
@@ -151,17 +162,22 @@ emit() { printf '%s|%s|6|1700000000\n' "$1" "$2" >>"$EVENTS"; }
 
 @test "unplugging while the Start prompt is open cancels it" {
     plug 1
-    echo 4 >"$M/notify-delay"
+    echo 2 >"$M/notify-delay"
     echo start >"$M/notify-answer"
     "$PROMPT" 3>&- &
     first=$!
-    sleep 1
+    wait_for_log "Start Fiero Hotspot" "$M/notify" 5
     plug 0
     rm -f "$M/notify-delay"
     "$PROMPT"
-    sleep 0.5
-    refute kill -0 "$first"
-    sleep 4
+    for _ in $(seq 1 40); do
+        if ! kill -0 "$first" 2>/dev/null && ! pgrep -f "notify-send.*Start Fiero Hotspot" >/dev/null; then
+            break
+        fi
+        sleep 0.05
+    done
+    refute kill -0 "$first" 2>/dev/null
+    refute pgrep -f "notify-send.*Start Fiero Hotspot" >/dev/null
     [ ! -f "$M/sudo" ]
 }
 

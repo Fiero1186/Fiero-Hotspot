@@ -14,7 +14,9 @@ setup() {
 }
 
 teardown() {
-    stop_daemon >/dev/null 2>&1 || true
+    if [ -s "$M/main.pid" ] && kill -0 "$(cat "$M/main.pid" 2>/dev/null)" 2>/dev/null; then
+        stop_daemon >/dev/null 2>&1 || true
+    fi
     kill_doubles
 }
 
@@ -99,6 +101,7 @@ teardown() {
 }
 
 @test "hung create_ap is forced down; only its own hostapd is killed" {
+    export AP_STOP_TIMEOUT=1
     touch "$M/ignore-usr1"
     bash -c "exec -a 'hostapd /tmp/other/hostapd.conf' sleep 1000" 3>&- &
     other=$!
@@ -111,6 +114,7 @@ teardown() {
 }
 
 @test "a failing 'iw dev link' means the interface is gone, not a roam" {
+    export DEVICE_CONFIRM=1
     start_daemon
     touch "$M/link-fails"
     wait_for_log "is unusable" "$M/start.log" 25
@@ -143,6 +147,7 @@ teardown() {
 }
 
 @test "a forced teardown restores the pre-launch iptables baseline" {
+    export AP_STOP_TIMEOUT=1
     touch "$M/ignore-usr1"
     start_daemon
     [ -f /run/fiero-hotspot/snapshot/iptables.rules ]
@@ -188,6 +193,7 @@ teardown() {
 }
 
 @test "channel drift preserves the pre-launch snapshot across forced teardown" {
+    export AP_STOP_TIMEOUT=1
     start_daemon
     [ -f /run/fiero-hotspot/snapshot/iptables.rules ]
     touch "$M/ignore-usr1"
@@ -212,6 +218,7 @@ teardown() {
 }
 
 @test "restore_nm_conf anchors interface names and matches virtual ap0" {
+    export AP_STOP_TIMEOUT=1
     mkdir -p /etc/NetworkManager
     printf '[keyfile]\nunmanaged-devices=interface-name:wlan01\n' >/etc/NetworkManager/NetworkManager.conf
     touch "$M/ignore-usr1"
@@ -270,6 +277,7 @@ teardown() {
 }
 
 @test "stop during DEVICE_CONFIRM sleep does not get overwritten by DISCONNECTED" {
+    export DEVICE_CONFIRM=1
     start_daemon
     touch "$M/link-fails"
     wait_for_log "Re-checking in" "$M/start.log" 10

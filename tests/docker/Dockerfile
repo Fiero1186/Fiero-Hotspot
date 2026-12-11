@@ -5,7 +5,7 @@ FROM debian:trixie-slim
 
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        bash bats ca-certificates iw perl procps shellcheck sudo systemd util-linux \
+        bash bats iw perl procps shellcheck sudo systemd util-linux \
     && rm -rf /var/lib/apt/lists/*
 
 ENV FIERO_TEST_CONTAINER=1
