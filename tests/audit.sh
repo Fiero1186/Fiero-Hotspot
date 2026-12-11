@@ -13,18 +13,15 @@ while IFS= read -r -d '' script; do
         echo "[FAIL] Syntax error in $script"
         FAILURES=$((FAILURES + 1))
     fi
-done < <(find . -type f \( -name "*.sh" -o -path "./lib/*" -o -path "./tests/docker/mocks/*" -o -name "*.bash" \) -print0)
+done < <(find . \( -path ./.git -o -path './test-logs-*' \) -prune -o -type f \( -name "*.sh" -o -path "./lib/*" -o -path "./tests/docker/mocks/*" -o -name "*.bash" \) -print0)
 
 echo -e "\n=== 2. Static Analysis (shellcheck) ==="
 if command -v shellcheck >/dev/null 2>&1; then
-    mapfile -d '' STRICT_SCRIPTS < <(find . -type f \( -name "*.sh" -o -path "./lib/*" -o -path "./tests/docker/mocks/*" \) ! -path "./tests/live/test_harness.sh" -print0)
+    mapfile -d '' STRICT_SCRIPTS < <(find . \( -path ./.git -o -path './test-logs-*' \) -prune -o -type f \( -name "*.sh" -o -path "./lib/*" -o -path "./tests/docker/mocks/*" \) -print0)
     if ! shellcheck -x "${STRICT_SCRIPTS[@]}"; then
         FAILURES=$((FAILURES + 1))
     fi
     if [ -f ./tests/docker/helpers.bash ] && ! shellcheck -s bash -x ./tests/docker/helpers.bash; then
-        FAILURES=$((FAILURES + 1))
-    fi
-    if [ -f ./tests/live/test_harness.sh ] && ! shellcheck -x ./tests/live/test_harness.sh; then
         FAILURES=$((FAILURES + 1))
     fi
 else
@@ -33,14 +30,27 @@ else
 fi
 
 echo -e "\n=== 3. Systemd Unit Sandboxing (systemd-analyze) ==="
-while IFS= read -r -d '' unit; do
-    echo "Auditing: $unit"
-    score=$(systemd-analyze --offline=true security "$unit" 2>/dev/null | grep "Overall exposure level")
-    echo "  -> $score"
-    if [[ "$score" =~ EXPOSED ]]; then
-        echo "[WARN] $unit has an EXPOSED security rating."
-    fi
-done < <(find . -type f -name "*.service" -print0)
+if command -v systemd-analyze >/dev/null 2>&1; then
+    while IFS= read -r -d '' unit; do
+        echo "Auditing: $unit"
+        score=""
+        if sa_out=$(systemd-analyze --offline=true --threshold=50 security "$unit" 2>/dev/null); then
+            score=$(printf '%s\n' "$sa_out" | grep "Overall exposure level" || true)
+            echo "  -> $score"
+        else
+            score=$(printf '%s\n' "$sa_out" | grep "Overall exposure level" || true)
+            echo "  -> $score"
+            echo "[FAIL] $unit failed systemd-analyze security check (5.0 threshold)."
+            FAILURES=$((FAILURES + 1))
+        fi
+        if [[ "$score" =~ EXPOSED ]]; then
+            echo "[WARN] $unit has an EXPOSED security rating."
+        fi
+    done < <(find . \( -path ./.git -o -path './test-logs-*' \) -prune -o -type f -name "*.service" -print0)
+else
+    echo "[SKIP] systemd-analyze not installed."
+    SKIPPED+=("systemd-analyze")
+fi
 
 echo -e "\n=== 4. Secret & Token Detection (gitleaks) ==="
 if command -v gitleaks >/dev/null 2>&1; then

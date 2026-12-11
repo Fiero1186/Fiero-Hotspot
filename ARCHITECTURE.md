@@ -19,7 +19,7 @@ udev event (AC online/offline)
                           ├─> flock -n /run/fiero-hotspot.lock
                           ├─> create_ap --config /run/fiero-hotspot/create_ap.conf
                           └─> set_state → /run/fiero-hotspot/state + events
-                                └─> fiero-prompt watch (tail -n0 -F, inotify)
+                                └─> fiero-prompt watch (tail -n0 -F inotify; 30s bus/lock check)
                                       └─> notify-send (as the logged-in user)
 ```
 
@@ -184,7 +184,7 @@ bus at all.
 
 **The bus address is set explicitly, not inherited.** `fiero-prompt` does not
 rely on `dbus-launch` or `systemctl --user import-env`. It computes
-`/run/user/$(id -u)/bus` and exports
+`/run/user/$EUID/bus` and exports
 `DBUS_SESSION_BUS_ADDRESS="unix:path=$USER_BUS"` itself. The reason is
 environmental: a `udev → systemd-run → su` chain hands over a stripped
 environment with no `XDG_RUNTIME_DIR`, so libnotify has nothing to fall back
@@ -195,8 +195,9 @@ socket, the script exits `0` quietly.
 the control and instance-lock descriptors in the child. Without it a surviving
 `create_ap` would keep the lock held after the daemon died, and every subsequent
 `start` would falsely report "Another instance is running". The watcher's `tail`
-coprocess is spawned with `8>&-` for the same reason, so the watcher lock
-cannot leak into a child either.
+coprocess and `notify-send` invocations pass `8>&-` for the same reason, so
+the watcher lock cannot leak into a child either (and `fiero-prompt` probes
+`$watch_lock` with `flock -n` before invoking `setsid` to skip duplicate spawns).
 
 **Four locks, distinct jobs.**
 
@@ -207,13 +208,20 @@ cannot leak into a child either.
 | `8` | `$XDG_RUNTIME_DIR/fiero-prompt.watch.lock` | watcher, whole lifetime | one event watcher per user session |
 | `9` (transient) | `$XDG_RUNTIME_DIR/fiero-prompt.lock` | prompt, debounce step only | serialises the AC-state read/compare/write. Deliberately **not** held while a notification is on screen |
 
+The lock paths under `$XDG_RUNTIME_DIR` fall back to `/run/user/$EUID` when
+`XDG_RUNTIME_DIR` is unset (for example under `su`). The prompt cooldown
+snapshot `fiero-prompt.state` always lives at `/run/user/$EUID/fiero-prompt.state`.
+
 `fiero-hotspot stop` does not take `/run/fiero-hotspot.lock` (FD `9`), so a
 manual stop can overlap a running or starting daemon; FD `7` coordinates that
 handshake cleanly with `$STOP_FLAG` and `$PID_FILE`.
 
 **Shared library.** Helper functions (`log`, `shquote`, `escape_regex`,
-`freq_to_channel`, `get_channel`, `refresh_supported_channels`, `ac_online`,
-`config_safe_value`, `validate_config_permissions`) live in
+`has_non_printable_ascii`, `config_safe_value`, `valid_unix_username`,
+`_freq_to_channel`, `freq_to_channel`, `_parse_channel_from_info_line`,
+`parse_channel_from_info_line`, `get_channel`, `detect_wifi_interfaces`,
+`parse_supported_channels`, `refresh_supported_channels`, `ac_online`,
+`validate_config_permissions`) live in
 `/usr/local/lib/fiero-hotspot/common.sh` (`0644 root:root`, `lib/common.sh` in
 the repository), eliminating copy-paste drift between `fiero-hotspot.sh`,
 `fiero-prompt.sh`, `install.sh`, and `tests/live/test_harness.sh`.
@@ -226,7 +234,10 @@ defunct `create_ap` is not mistaken for a running one.
 
 ## Recovery Paths
 
-**Channel drift.** The monitor loop polls the upstream channel every second.
+**Channel drift.** The monitor loop polls the upstream link every `2` seconds
+(`STEADY_POLL=2`) while healthy, dropping to `1` second (`UPSTREAM_POLL=1`)
+during upstream loss and resetting to `2` seconds on recovery (reading channel
+frequency directly from `iw dev $INTERFACE link`, with `get_channel` fallback).
 On a change to a channel that is in `SUPPORTED_CHANNELS`, it writes
 `CHANNEL_DRIFT`, tears the AP down while preserving the baseline snapshot
 (`stop_create_ap drift`), **re-reads the channel** (the link may have moved
@@ -242,7 +253,7 @@ does not immediately restart into another flap loop.
 
 **Upstream loss & off-channel scan probe.** Held through a 5 second grace
 window, then retried at 2s and 4s (2 windows, `backoff *= 2`, **11 seconds**
-total AP hold at 1s poll cadence). Because `#channels <= 1` radios cannot scan
+total AP hold at 1s `UPSTREAM_POLL` cadence). Because `#channels <= 1` radios cannot scan
 off-channel while `ap0` is active, exhaustion tears down `create_ap` in `drift`
 mode (`stop_create_ap drift`, unlocking the radio while preserving `snapshot/`)
 and polls `detect_channel` every 1s for up to `UPSTREAM_SCAN_WAIT` (default

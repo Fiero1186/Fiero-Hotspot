@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.4.2] - 2026-12-11
+
+### Changed
+- **Hot-path channel parsing (`lib/common.sh`, `fiero-hotspot.sh`, `fiero-prompt.sh`)**: Added pure-Bash `_freq_to_channel` and `_parse_channel_from_info_line` helpers, rewrote `get_channel` to scan `iw dev ... info` in Bash without `grep`/`awk`/subshells, and parsed `Connected to` + `freq:` directly from `iw dev ... link` output with `get_channel` fallback.
+- **`fiero-prompt.sh` & `lib/common.sh` overhead**: Pre-checked `$watch_lock` before spawning `setsid ... watch`, deferred `detect_wifi_interfaces` to the online branch, collapsed `validate_config_permissions` to a single `stat -c '%a|%U'`, and replaced `id -u`, `date`, `dirname`, `cut`, and `cat` calls with Bash builtins (`$EUID`, `printf '%(%s)T'`, `IFS=... read -r`).
+- **Installer, uninstaller, audit & harness**: Added static `PATH` to `install.sh` and `uninstall.sh`, consolidated `install.sh` power-supply probing, deferred `snapshot_deploy_targets` until after validation, atomically staged `99-fiero-hotspot.rules`, dropped spurious `udevadm trigger` on install/`--update`, gated `uninstall.sh` stop/reload calls, enforced `systemd-analyze --threshold=50` in `tests/audit.sh`, and cleaned up `tests/live/test_harness.sh` (`validate_config_permissions`, non-login `su`, retired drifted inline replicas).
+
+### Fixed
+- **Daemon steady-state `poll_int` latch (`fiero-hotspot.sh`)**: Added `STEADY_POLL=2` and reset `poll_int="$STEADY_POLL"` on both normal and post-scan link recovery so transient upstream drops no longer lock steady-state polling at `1s`.
+- **Watcher FD 8 leak (`fiero-prompt.sh`)**: Closed FD 8 (`8>&-`) on `coproc TAILER` and `notify-send` inside `watch_events()`.
+- **Doc sync**: Updated `ARCHITECTURE.md`, `README.md`, and `fiero-hotspot.conf.example` (`2s`/`1s` poll cadence, `read -t 30` idle checks, `EVENTS_MAX_LINES`, and `lib/common.sh` helper inventory).
+
 ## [2.4.1] - 2026-12-08
 
 ### Fixed
