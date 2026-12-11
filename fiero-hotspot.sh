@@ -20,7 +20,7 @@ shopt -s nullglob
 PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export PATH
 
-VERSION="2.4.2"
+VERSION="2.4.3"
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 if [ -f "$SCRIPT_DIR/lib/common.sh" ]; then
@@ -76,6 +76,8 @@ UPSTREAM_SCAN_WAIT="${UPSTREAM_SCAN_WAIT:-6}"
 DRIFT_MAX_RETRIES="${DRIFT_MAX_RETRIES:-5}"
 DRIFT_WINDOW="${DRIFT_WINDOW:-120}"
 EVENTS_MAX_LINES="${EVENTS_MAX_LINES:-500}"
+DEVICE_CONFIRM="${DEVICE_CONFIRM:-5}"
+AP_STOP_TIMEOUT="${AP_STOP_TIMEOUT:-15}"
 [[ "$UPSTREAM_GRACE" =~ ^[0-9]+$ ]] || UPSTREAM_GRACE=5
 [[ "$UPSTREAM_RETRIES" =~ ^[0-9]+$ ]] || UPSTREAM_RETRIES=2
 [[ "$UPSTREAM_BACKOFF" =~ ^[0-9]+$ ]] || UPSTREAM_BACKOFF=2
@@ -83,12 +85,12 @@ EVENTS_MAX_LINES="${EVENTS_MAX_LINES:-500}"
 [[ "$DRIFT_MAX_RETRIES" =~ ^[0-9]+$ ]] || DRIFT_MAX_RETRIES=5
 [[ "$DRIFT_WINDOW" =~ ^[0-9]+$ ]] || DRIFT_WINDOW=120
 [[ "$EVENTS_MAX_LINES" =~ ^[0-9]+$ ]] || EVENTS_MAX_LINES=500
+[[ "$DEVICE_CONFIRM" =~ ^[1-9][0-9]*$ ]] || DEVICE_CONFIRM=5
+[[ "$AP_STOP_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || AP_STOP_TIMEOUT=15
 STEADY_POLL=2
 UPSTREAM_POLL=1
 UPSTREAM_RECHECK=1
-DEVICE_CONFIRM=5
 AP_START_TIMEOUT=8
-AP_STOP_TIMEOUT=15
 CONFDIR_TICKS=30
 EXIT_CRASH=1
 EXIT_UPSTREAM=75
@@ -202,7 +204,10 @@ ensure_run_dir() {
 }
 
 read_state() {
-    [ -f "$1" ] && head -n1 "$1" 2>/dev/null
+    local line=""
+    [ -f "$1" ] || return 1
+    IFS= read -r line <"$1" 2>/dev/null || [ -n "$line" ] || return 1
+    printf '%s\n' "$line"
 }
 
 is_create_ap_pid() {
@@ -222,10 +227,12 @@ current_pid() {
 # actually uses (ap0, or the physical card with --no-virt) to
 # <confdir>/wifi_iface.
 find_confdir() {
-    local d
+    local d pid=""
     for d in /tmp/create_ap.*.conf.*; do
         [ -f "$d/pid" ] || continue
-        if [ "$(cat "$d/pid" 2>/dev/null)" = "$1" ]; then
+        pid=""
+        IFS= read -r pid <"$d/pid" 2>/dev/null || [ -n "$pid" ] || continue
+        if [ "$pid" = "$1" ]; then
             printf '%s' "$d"
             return 0
         fi
@@ -242,10 +249,10 @@ is_confdir_path() {
 # names a live create_ap and we refuse. A record left over from an earlier
 # generation therefore cannot redirect the rm -rf at a new instance.
 confdir_is_removable() {
-    local owner
+    local owner=""
     is_confdir_path "${1:-}" || return 1
     [ -d "$1" ] || return 0
-    owner=$(cat "$1/pid" 2>/dev/null) || return 1
+    IFS= read -r owner <"$1/pid" 2>/dev/null || [ -n "$owner" ] || return 1
     is_create_ap_pid "$owner" && return 1
     return 0
 }
@@ -441,7 +448,7 @@ launch_create_ap() {
         confdir=$(find_confdir "$CREATE_AP_PID") || confdir=""
         [ -n "$confdir" ] && break
         kill -0 "$CREATE_AP_PID" 2>/dev/null || break
-        sleep 0.1
+        [ "$attempt" -lt "$CONFDIR_TICKS" ] && sleep 0.1
     done
     [ -n "$confdir" ] && printf '%s\n' "$confdir" >"$CONFDIR_FILE"
     return 0
@@ -449,24 +456,36 @@ launch_create_ap() {
 
 # Wait until our create_ap has a running hostapd and an AP interface.
 wait_for_ap() {
-    local attempt confdir ap_iface
-    sleep 0.5
-    for ((attempt = 1; attempt <= AP_START_TIMEOUT; attempt++)); do
+    local attempt max_ticks=$((AP_START_TIMEOUT * 5))
+    local confdir="" cached_confdir="" escaped_confdir="" ap_iface=""
+    if [ -f "$CONFDIR_FILE" ]; then
+        IFS= read -r confdir <"$CONFDIR_FILE" 2>/dev/null || true
+        [ -d "$confdir" ] || confdir=""
+    fi
+    for ((attempt = 1; attempt <= max_ticks; attempt++)); do
         [ -f "$STOP_FLAG" ] && return 1
         kill -0 "$CREATE_AP_PID" 2>/dev/null || return 1
-        confdir=$(find_confdir "$CREATE_AP_PID") || confdir=""
+        if [ -z "$confdir" ] || [ ! -d "$confdir" ]; then
+            confdir=$(find_confdir "$CREATE_AP_PID") || confdir=""
+        fi
         if [ -n "$confdir" ] && [ -f "$confdir/wifi_iface" ]; then
-            ap_iface=$(cat "$confdir/wifi_iface" 2>/dev/null)
-            if [ -n "$ap_iface" ] && iw dev "$ap_iface" info >/dev/null 2>&1 &&
-                pgrep -f "hostapd.*$(escape_regex "$confdir")/hostapd.conf" >/dev/null; then
-                printf '%s\n' "$confdir" >"$CONFDIR_FILE"
-                printf '%s\n' "$ap_iface" >"$IFACE_FILE"
-                # create_ap has read its config; don't keep the passphrase around
-                rm -f "$AP_CONF"
-                return 0
+            ap_iface=""
+            IFS= read -r ap_iface <"$confdir/wifi_iface" 2>/dev/null || true
+            if [ -n "$ap_iface" ] && iw dev "$ap_iface" info >/dev/null 2>&1; then
+                if [ "$confdir" != "$cached_confdir" ]; then
+                    escaped_confdir=$(escape_regex "$confdir")
+                    cached_confdir="$confdir"
+                fi
+                if pgrep -f "hostapd.*${escaped_confdir}/hostapd.conf" >/dev/null; then
+                    printf '%s\n' "$confdir" >"$CONFDIR_FILE"
+                    printf '%s\n' "$ap_iface" >"$IFACE_FILE"
+                    # create_ap has read its config; don't keep the passphrase around
+                    rm -f "$AP_CONF"
+                    return 0
+                fi
             fi
         fi
-        sleep 1
+        [ "$attempt" -lt "$max_ticks" ] && sleep 0.2
     done
     return 1
 }
@@ -489,16 +508,26 @@ stop_create_ap() {
         tree=$(descendant_pids "$pid")
         # USR1 is create_ap's clean-exit signal (same as `create_ap --stop`)
         kill -USR1 "$pid" 2>/dev/null || true
-        for ((i = 0; i < AP_STOP_TIMEOUT * 2; i++)); do
+        local fast_ticks=10 slow_ticks=0 total_ticks
+        [ "$AP_STOP_TIMEOUT" -gt 1 ] && slow_ticks=$(( (AP_STOP_TIMEOUT - 1) * 2 ))
+        total_ticks=$((fast_ticks + slow_ticks))
+        for ((i = 0; i <= total_ticks; i++)); do
             kill -0 "$pid" 2>/dev/null || break
-            sleep 0.5
+            if [ "$i" -lt "$total_ticks" ]; then
+                if [ "$i" -lt "$fast_ticks" ]; then
+                    sleep 0.1
+                else
+                    sleep 0.5
+                fi
+            fi
         done
-        kill -0 "$pid" 2>/dev/null || clean=1
         if kill -0 "$pid" 2>/dev/null; then
             log "WARN" "create_ap (pid $pid) did not exit within ${AP_STOP_TIMEOUT}s; forcing it."
             kill -TERM "$pid" 2>/dev/null || true
             sleep 2
             kill -KILL "$pid" 2>/dev/null || true
+        else
+            clean=1
         fi
         kill_descendants "$tree"
     elif [ -f "$SNAP_DIR/.clean" ]; then
@@ -755,7 +784,7 @@ monitor_hotspot() {
                                 reconnected=1
                                 break
                             fi
-                            sleep 1
+                            [ "$scan_i" -lt $((UPSTREAM_SCAN_WAIT - 1)) ] && sleep 1
                         done
                     fi
                     if [ "$reconnected" -eq 1 ]; then
@@ -823,14 +852,15 @@ set_client_traps() {
 }
 
 foreign_create_ap_running() {
-    local escaped_if f pid
+    local escaped_if f pid=""
     escaped_if=$(escape_regex "$INTERFACE")
     if pgrep -f "(^|/)create_ap[[:space:]].*[[:space:]]${escaped_if}([[:space:]]|$)" >/dev/null 2>&1; then
         return 0
     fi
     for f in "/tmp/create_ap.${INTERFACE}.conf."*/pid; do
         [ -f "$f" ] || continue
-        pid=$(cat "$f" 2>/dev/null || true)
+        pid=""
+        IFS= read -r pid <"$f" 2>/dev/null || [ -n "$pid" ] || continue
         if is_create_ap_pid "$pid"; then
             return 0
         fi

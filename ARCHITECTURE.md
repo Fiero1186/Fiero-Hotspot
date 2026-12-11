@@ -224,7 +224,9 @@ handshake cleanly with `$STOP_FLAG` and `$PID_FILE`.
 `validate_config_permissions`) live in
 `/usr/local/lib/fiero-hotspot/common.sh` (`0644 root:root`, `lib/common.sh` in
 the repository), eliminating copy-paste drift between `fiero-hotspot.sh`,
-`fiero-prompt.sh`, `install.sh`, and `tests/live/test_harness.sh`.
+`fiero-prompt.sh`, `install.sh`, and `tests/live/test_harness.sh`. Inside
+`refresh_supported_channels`, the PHY name is read from
+`/sys/class/net/$iface/phy80211/name` first with an `iw dev` fallback.
 
 **Validation of what the daemon acts on.** A PID read from a file is never
 trusted on its own. `is_create_ap_pid` applies four gates — numeric, present
@@ -242,7 +244,8 @@ On a change to a channel that is in `SUPPORTED_CHANNELS`, it writes
 `CHANNEL_DRIFT`, tears the AP down while preserving the baseline snapshot
 (`stop_create_ap drift`), **re-reads the channel** (the link may have moved
 again during the up-to-15-second teardown), and relaunches with an 8-second
-`wait_for_ap` budget. A change to an unsupported channel writes
+`wait_for_ap` budget (`0.2s` ticks, reusing `$CONFDIR_FILE` with `find_confdir`
+fallback). A change to an unsupported channel writes
 `CHANNEL_UNSUPPORTED` and exits `0` rather than trying an impossible retune.
 
 **Drift flap protection.** Drift restarts are bounded by a sliding-window rate
@@ -265,9 +268,10 @@ detected channel. On exhaustion: `DISCONNECTED`, exit `75`, no systemd restart.
 
 **Device loss** is a different failure. If `iw dev $INTERFACE link` stops
 responding, that is a hardware or driver event, not a roam, and it gets a
-single 5 second re-confirm instead of the ladder before the same
-`DISCONNECTED` / exit `75` verdict. A `gone` link state is distinguished from
-a `down` one precisely so the two are not confused.
+single `DEVICE_CONFIRM` re-confirm (default `5` seconds, env-overridable `>= 1`)
+instead of the ladder before the same `DISCONNECTED` / exit `75` verdict. A
+`gone` link state is distinguished from a `down` one precisely so the two are
+not confused.
 
 **Teardown ordering.** The descendant process tree is collected **while
 `create_ap` is still alive**, because once the parent dies its children are
@@ -278,8 +282,10 @@ cannot reach another instance's `hostapd` or a process in another mount
 namespace.
 
 The sequence is: collect tree → `USR1` to `create_ap` (its clean-exit signal,
-equivalent to `create_ap --stop`) → wait up to 15 seconds → `TERM` then 2s
-then `KILL` if it hung → reap the collected tree with `TERM`, 1s, `KILL`. The
+equivalent to `create_ap --stop`) → wait up to `AP_STOP_TIMEOUT` seconds
+(default `15`, env-overridable `>= 1`, polling `0.1s` for the first `1s` then
+`0.5s`) → `TERM` then 2s then `KILL` if it hung → reap the collected tree with
+`TERM`, 1s, `KILL`. The
 wait before forcing matters: `create_ap`'s own cleanup restores `ip_forward`,
 removes its iptables rules and undoes its NetworkManager changes, and killing
 it early leaves the system dirty.

@@ -19,7 +19,9 @@ if command -v cygpath >/dev/null 2>&1; then
     export MSYS_NO_PATHCONV=1
 fi
 
-docker build --quiet --tag "$IMAGE" tests/docker >/dev/null
+if [ "${FIERO_SKIP_BUILD:-0}" != "1" ]; then
+    docker build --quiet --tag "$IMAGE" tests/docker >/dev/null
+fi
 
 tty_flag=()
 [ -t 1 ] && tty_flag=(--tty)
@@ -28,7 +30,7 @@ tty_flag=()
 # /sys/class/power_supply; the tests write it at /fake-power. Docker's default
 # AppArmor profile (Linux hosts, e.g. CI) denies every write under /sys, even
 # to a mount placed there, so tests must never write through the /sys path.
-POWER_VOLUME="fiero-test-power-$$"
+POWER_VOLUME="fiero-test-power-${1:-all}-$$"
 docker volume create "$POWER_VOLUME" >/dev/null
 trap 'docker volume rm -f "$POWER_VOLUME" >/dev/null 2>&1 || true' EXIT
 

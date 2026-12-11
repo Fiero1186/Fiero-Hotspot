@@ -109,18 +109,29 @@ detect_wifi_interfaces() {
 }
 
 parse_supported_channels() {
-    local out
-    out=$(grep -E '\* [0-9]+(\.[0-9]+)? MHz \[[0-9]+\]' |
-        grep -viE '(disabled|no IR|radar detection)' |
-        awk -F'[][]' '{print $2}' |
-        paste -sd, -) || true
-    printf '%s' "$out"
+    awk '
+        {
+            low = tolower($0)
+            if (low ~ /\* [0-9]+(\.[0-9]+)? mhz \[[0-9]+\]/ &&
+                low !~ /(disabled|no ir|radar detection)/ &&
+                match(low, /mhz \[[0-9]+\]/)) {
+                ch = substr(low, RSTART + 5, RLENGTH - 6)
+                out = (out == "" ? ch : out "," ch)
+            }
+        }
+        END { printf "%s", out }
+    ' || true
 }
 
 refresh_supported_channels() {
-    local iface="${1:-${INTERFACE:-}}" phy fresh=""
+    local iface="${1:-${INTERFACE:-}}" phy="" fresh=""
     [ -n "$iface" ] || return 1
-    phy=$(iw dev "$iface" info 2>/dev/null | awk '/wiphy/{print "phy"$2; exit}')
+    if [ -r "/sys/class/net/$iface/phy80211/name" ]; then
+        IFS= read -r phy <"/sys/class/net/$iface/phy80211/name" 2>/dev/null || true
+    fi
+    if [ -z "$phy" ]; then
+        phy=$(iw dev "$iface" info 2>/dev/null | awk '/wiphy/{print "phy"$2; exit}')
+    fi
     if [ -n "$phy" ]; then
         fresh=$(iw phy "$phy" info 2>/dev/null | parse_supported_channels)
     fi
